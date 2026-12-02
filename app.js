@@ -10,6 +10,19 @@ const escapeHtml = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','
 const nfkc = s => String(s ?? '').normalize('NFKC');
 const countChars = s => [...s].filter(c => !/\s/u.test(c)).length;
 const setStatus = msg => { $('importStatus').textContent = msg; };
+// 診断欄：起動状況やエラーを画面上部に表示する（データには触れない）
+const diagBox = (() => {
+  const el = document.createElement('pre');
+  el.id = 'diag';
+  el.style.cssText = 'white-space:pre-wrap;font-size:13px;line-height:1.6;background:#1b2532;color:#cfe3ff;border:1px solid #435369;border-radius:10px;padding:10px;margin:0 0 15px;font-family:inherit';
+  const m = document.querySelector('main');
+  if (m) m.prepend(el);
+  return el;
+})();
+function diag(msg) { diagBox.textContent += msg + '\n'; }
+diag('起動: 校内資料検索 v0.7.1（診断版）の読み込みOK');
+window.addEventListener('error', e => diag('エラー: ' + (e.message || e.type)));
+window.addEventListener('unhandledrejection', e => diag('エラー(非同期): ' + ((e.reason && e.reason.message) || e.reason)));
 
 // ---- 設定 -------------------------------------------------------------
 const PDFJS_BASE = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/';
@@ -345,6 +358,9 @@ $('files').addEventListener('change', async e => {
 });
 
 async function renderDocs() {
+  try { await renderDocsInner(); } catch (e) { diag('資料一覧の表示でエラー: ' + e.message); }
+}
+async function renderDocsInner() {
   if (!db) return;
   const q = nfkc($('query').value).trim().toLowerCase().split(/\s+/).filter(Boolean);
   const docs = (await getAll('docs')).sort((a, b) => b.added - a.added);
@@ -387,6 +403,9 @@ async function addEvent() {
   renderEvents();
 }
 async function renderEvents() {
+  try { await renderEventsInner(); } catch (e) { diag('予定一覧の表示でエラー: ' + e.message); }
+}
+async function renderEventsInner() {
   if (!db) return;
   const q = $('eventQuery').value.trim().toLowerCase();
   const all = (await getAll('events')).sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time));
@@ -455,17 +474,29 @@ $('restore').addEventListener('change', async e => {
   }
 });
 async function storageInfo() {
-  $('storageStatus').textContent = `資料 ${(await getAll('docs')).length}件、予定 ${(await getAll('events')).length}件を保存中。`;
+  try {
+    $('storageStatus').textContent = `資料 ${(await getAll('docs')).length}件、予定 ${(await getAll('events')).length}件を保存中。`;
+  } catch (e) {
+    $('storageStatus').textContent = '保存件数の取得でエラー: ' + e.message;
+  }
 }
 
 // ---- 起動 -------------------------------------------------------------
 // v0.6にあった「起動時に旧PDFの本文を消す処理」は、既存データ保護のため削除しました。
-init().then(() => {
+$('docsList').innerHTML = '<p class="hint">端末内の保存領域を準備中…</p>';
+init().then(async () => {
+  diag('データベース接続: OK');
   try { navigator.storage?.persist?.(); } catch (_) {}
   renderDocs();
   renderEvents();
+  try {
+    const [d, x] = await Promise.all([getAll('docs'), getAll('events')]);
+    diag(`保存されている資料: ${d.length}件 / 予定: ${x.length}件`);
+  } catch (e) {
+    diag('保存データの読み取りエラー: ' + e.message);
+  }
   $('eventDate').value = new Date().toLocaleDateString('sv-SE');
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
     navigator.serviceWorker.register('./sw.js').catch(() => {});
   }
-}).catch(e => alert('端末内保存を利用できません: ' + e.message));
+}).catch(e => { diag('データベース接続: 失敗（' + e.message + '）'); alert('端末内保存を利用できません: ' + e.message); });
