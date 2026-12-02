@@ -20,7 +20,7 @@ const diagBox = (() => {
   return el;
 })();
 function diag(msg) { diagBox.textContent += msg + '\n'; }
-diag('起動: 校内資料検索 v0.7.1（診断版）の読み込みOK');
+diag('起動: 校内資料検索 v0.7.2（診断版）の読み込みOK');
 window.addEventListener('error', e => diag('エラー: ' + (e.message || e.type)));
 window.addEventListener('unhandledrejection', e => diag('エラー(非同期): ' + ((e.reason && e.reason.message) || e.reason)));
 
@@ -47,13 +47,23 @@ function showTab(t) {
 // ---- IndexedDB（既存データを壊さないよう、既存ストアは作り直さない） ----
 function init() {
   return new Promise((resolve, reject) => {
-    const r = indexedDB.open('school-search-local-v1', 1);
+    // 版の番号を指定せずに開く（既存の版が新しくても、データを消さずに開けるようにするため）
+    const r = indexedDB.open('school-search-local-v1');
     r.onupgradeneeded = () => {
       const d = r.result;
       if (!d.objectStoreNames.contains('docs')) d.createObjectStore('docs', {keyPath: 'id'});
       if (!d.objectStoreNames.contains('events')) d.createObjectStore('events', {keyPath: 'id'});
     };
-    r.onsuccess = () => { db = r.result; resolve(); };
+    r.onsuccess = () => {
+      db = r.result;
+      if (!db.objectStoreNames.contains('docs') || !db.objectStoreNames.contains('events')) {
+        db.close();
+        reject(Error('保存領域の構成が想定と違います。データは変更していません'));
+        return;
+      }
+      diag('保存領域の版: ' + db.version + '（資料・予定の保存先あり）');
+      resolve();
+    };
     r.onerror = () => reject(r.error);
   });
 }
