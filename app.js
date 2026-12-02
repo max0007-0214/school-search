@@ -1,16 +1,20 @@
 'use strict';
-// 校内資料検索 v0.7
-// 既存のIndexedDB（school-search-local-v1 / docs・events）の構造と名前は変更しない。
-// 通信: 資料の内容は一切送信しない。PDF解析・OCRのプログラム本体のみCDNから読み込む。
+// 校内資料検索 v0.8
+// 既存のIndexedDB（school-search-local-v1 / docs・events）は名前も構造も変えない。
+// 追加項目：原本PDF（blob）と位置情報（layout）を新しく取り込んだ資料にだけ保存する。
+// 通信：資料の内容は送信しない。PDF解析・OCRのプログラムだけをCDNから読み込む。
 
 let db;
 let wakeLock = null;
+let searchMode = 'exact';   // 'exact' = 完全一致 / 'fuzzy' = あいまい検索
 const $ = id => document.getElementById(id);
 const escapeHtml = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const nfkc = s => String(s ?? '').normalize('NFKC');
 const countChars = s => [...s].filter(c => !/\s/u.test(c)).length;
 const setStatus = msg => { $('importStatus').textContent = msg; };
-// 診断欄：起動状況やエラーを画面上部に表示する（データには触れない）
+const r1 = v => Math.round(v * 10) / 10;
+
+// ---- 画面上の診断欄（起動状況・エラーを表示） ----------------------------
 const diagBox = (() => {
   const el = document.createElement('pre');
   el.id = 'diag';
@@ -20,22 +24,20 @@ const diagBox = (() => {
   return el;
 })();
 function diag(msg) { diagBox.textContent += msg + '\n'; }
-diag('起動: 校内資料検索 v0.7.2（診断版）の読み込みOK');
 window.addEventListener('error', e => diag('エラー: ' + (e.message || e.type)));
 window.addEventListener('unhandledrejection', e => diag('エラー(非同期): ' + ((e.reason && e.reason.message) || e.reason)));
 
-// ---- 設定 -------------------------------------------------------------
+// ---- 設定 ---------------------------------------------------------------
 const PDFJS_BASE = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/';
-// OCR（Tesseract.js、無料・オープンソース）。初回のみ読み込み、Service Workerがキャッシュします。
 const OCR_JS = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js';
 const OCR_WORKER = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/worker.min.js';
 const OCR_CORE = 'https://cdn.jsdelivr.net/npm/tesseract.js-core@5.1.0/';
 const OCR_LANG_DATA = 'https://cdn.jsdelivr.net/npm/@tesseract.js-data/jpn/4.0.0_best_int/';
 const OCR_LANG = 'jpn';
-const OCR_SCALE = 3;                 // 1pt=1/72インチ。3倍は約216dpi相当
+const OCR_SCALE = 4;                 // 1pt=1/72インチ。4倍は約288dpi相当（精度を上げるため3→4）
 const OCR_MAX_PIXELS = 12000000;     // iPad Safariのcanvas上限より余裕を持たせる
 
-// ---- 画面切替 ---------------------------------------------------------
+// ---- 画面切替 -----------------------------------------------------------
 function showTab(t) {
   for (const x of ['docs', 'events', 'help']) {
     $(x).classList.toggle('hide', x !== t);
@@ -44,10 +46,9 @@ function showTab(t) {
   if (t === 'help') storageInfo();
 }
 
-// ---- IndexedDB（既存データを壊さないよう、既存ストアは作り直さない） ----
+// ---- IndexedDB（版の番号を指定せず開く：既存データを壊さないため） ----------
 function init() {
   return new Promise((resolve, reject) => {
-    // 版の番号を指定せずに開く（既存の版が新しくても、データを消さずに開けるようにするため）
     const r = indexedDB.open('school-search-local-v1');
     r.onupgradeneeded = () => {
       const d = r.result;
@@ -97,7 +98,7 @@ function del(name, id) {
   });
 }
 
-// ---- Word / Excel（zip内のXMLを読む） ---------------------------------
+// ---- Word / Excel（zip内のXMLを読む） ----------------------------------
 const decoder = new TextDecoder();
 const u16 = (v, p) => v.getUint16(p, true);
 const u32 = (v, p) => v.getUint32(p, true);
@@ -158,11 +159,14 @@ async function extract(file, progress) {
   if (['txt', 'csv', 'md', 'html', 'htm', 'json', 'xml'].includes(ext)) return {text: await file.text(), note: '', method: 'text'};
   if (['doc', 'xls'].includes(ext)) return {text: '', note: '旧形式の本文抽出には未対応', method: ''};
   if (ext === 'docx' || ext === 'xlsx') return {text: await extractOfficeXml(file, ext), note: '', method: 'text'};
-  if (ext === 'pdf') return extractPdf(await file.arrayBuffer(), progress);
+  if (ext === 'pdf') {
+    const r = await extractPdf(await file.arrayBuffer(), progress);
+    return {...r, blob: file};   // 原本PDFも端末内に保存する
+  }
   return {text: '', note: '本文抽出非対応', method: ''};
 }
 
-// ---- 外部ライブラリの読み込み（初回のみ、以後は再利用） --------------------
+// ---- 外部ライブラリの読み込み（初回のみ、以後は再利用） ------------------
 const loadingScripts = {};
 function loadScript(url, globalName, message) {
   if (window[globalName]) return Promise.resolve(window[globalName]);
@@ -170,7 +174,7 @@ function loadScript(url, globalName, message) {
     loadingScripts[url] = new Promise((resolve, reject) => {
       const s = document.createElement('script');
       s.src = url;
-      const fail = err => { delete loadingScripts[url]; reject(err) };
+      const fail = err => { delete loadingScripts[url]; reject(err); };
       s.onload = () => window[globalName] ? resolve(window[globalName]) : fail(Error(message));
       s.onerror = () => fail(Error(message + '（インターネット接続を確認してください）'));
       document.head.appendChild(s);
@@ -178,46 +182,52 @@ function loadScript(url, globalName, message) {
   }
   return loadingScripts[url];
 }
+async function ensurePdfJs() {
+  const lib = await loadScript(PDFJS_BASE + 'pdf.min.js', 'pdfjsLib', 'PDF解析ライブラリを読み込めません');
+  lib.GlobalWorkerOptions.workerSrc = PDFJS_BASE + 'pdf.worker.min.js';
+  return lib;
+}
+
+// ---- 位置情報つきの「かけら」 --------------------------------------------
+// 1かけら = [文字列] または [文字列, x, y, w, h]（x,y,w,h は原本の1倍サイズ・左上原点）
+// 本文は必ず「かけらの文字列を順につなげたもの」になる。こうしておくと、検索位置と原本の位置がずれない。
+const pieceText = pieces => pieces.map(p => p[0]).join('');
+const lastIsNewline = pieces => pieces.length > 0 && pieces[pieces.length - 1][0].endsWith('\n');
+function itemPiece(it, s, vp) {
+  const t = it.transform || [1, 0, 0, 1, 0, 0];
+  const h = Math.abs(it.height) || Math.abs(t[3]) || 10;
+  const w = Math.abs(it.width) || 0;
+  const a = vp.convertToViewportPoint(t[4], t[5] + h);
+  const b = vp.convertToViewportPoint(t[4] + w, t[5]);
+  return [s, r1(Math.min(a[0], b[0])), r1(Math.min(a[1], b[1])), r1(Math.abs(b[0] - a[0])), r1(Math.abs(b[1] - a[1]))];
+}
 
 // ---- PDF：文字データの読み取り ----------------------------------------
-// v0.6の不具合: 全項目の後ろに空白を入れていたため、日本語の語句が「短縮 B 校時」のように分割された。
-// 修正: 実際に文字間の隙間がある場合だけ空白を入れる。
-function joinTextItems(items) {
-  let out = '', prev = null;
-  for (const item of items) {
-    const s = item.str || '';
-    if (prev && s && item.transform && prev.transform) {
-      const dy = Math.abs(item.transform[5] - prev.transform[5]);
-      if (dy > 3) {
-        if (!out.endsWith('\n')) out += '\n';
-      } else {
-        const size = Math.abs(prev.transform[3]) || Math.abs(prev.transform[0]) || 10;
-        const gap = item.transform[4] - (prev.transform[4] + (prev.width || 0));
-        if (gap > size * 0.3) out += ' ';
-      }
-    }
-    out += s;
-    if (item.hasEOL && !out.endsWith('\n')) out += '\n';
-    if (s) prev = item;
-  }
-  return out;
-}
-function normalizeText(s) {
-  return nfkc(s).replace(/[ \t]+/g, ' ').replace(/ *\n */g, '\n').replace(/\n{3,}/g, '\n\n').trim();
-}
 async function readTextLayer(page) {
+  const vp = page.getViewport({scale: 1});
   const content = await page.getTextContent({disableCombineTextItems: false, includeMarkedContent: false});
   const items = content.items.filter(i => typeof i.str === 'string');
-  const text = normalizeText(joinTextItems(items));
-  return {text, itemCount: items.length, chars: countChars(text)};
+  const pieces = [];
+  let prev = null;
+  for (const it of items) {
+    const s = nfkc(it.str);
+    if (prev && s && prev.transform && it.transform) {
+      const dy = Math.abs(it.transform[5] - prev.transform[5]);
+      if (dy > 3) {
+        if (!lastIsNewline(pieces)) pieces.push(['\n']);
+      } else {
+        const size = Math.abs(prev.transform[3]) || Math.abs(prev.transform[0]) || 10;
+        const gap = it.transform[4] - (prev.transform[4] + (prev.width || 0));
+        if (gap > size * 0.3) pieces.push([' ']);
+      }
+    }
+    if (s) { pieces.push(itemPiece(it, s, vp)); prev = it; }
+    if (it.hasEOL && !lastIsNewline(pieces)) pieces.push(['\n']);
+  }
+  return {pieces, chars: countChars(pieceText(pieces)), itemCount: items.length};
 }
 
-// ---- PDF：OCR（画像だけのページ用） ------------------------------------
-// OCRの認識結果は「日 本 語」のように文字間に空白が入りやすいため、日本語どうしの間の空白を除きます。
-function compactCjkSpaces(s) {
-  const cjk = '[\\u3000-\\u9fff\\uf900-\\ufaff\\uff00-\\uffef]';
-  return s.replace(new RegExp('(' + cjk + ')[ ]+(?=' + cjk + ')', 'g'), '$1');
-}
+// ---- PDF：OCR（画像だけのページ用） -----------------------------------
 async function renderPageForOcr(page) {
   const base = page.getViewport({scale: 1});
   let scale = OCR_SCALE;
@@ -232,7 +242,39 @@ async function renderPageForOcr(page) {
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   await page.render({canvasContext: ctx, viewport}).promise;
+  binarizeCanvas(canvas);
   return canvas;
+}
+// 白黒化（大津の方法）：スキャンの文字を読みやすくして、OCRの誤認識を減らす
+function binarizeCanvas(canvas) {
+  const ctx = canvas.getContext('2d');
+  const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const d = img.data;
+  const hist = new Array(256).fill(0);
+  for (let i = 0; i < d.length; i += 4) {
+    const g = Math.round(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]);
+    d[i] = d[i + 1] = d[i + 2] = g;
+    hist[g]++;
+  }
+  const total = canvas.width * canvas.height;
+  let sumAll = 0;
+  for (let t = 0; t < 256; t++) sumAll += t * hist[t];
+  let sumB = 0, wB = 0, best = -1, thr = 128;
+  for (let t = 0; t < 256; t++) {
+    wB += hist[t];
+    if (wB === 0) continue;
+    const wF = total - wB;
+    if (wF === 0) break;
+    sumB += t * hist[t];
+    const mB = sumB / wB, mF = (sumAll - sumB) / wF;
+    const between = wB * wF * (mB - mF) * (mB - mF);
+    if (between > best) { best = between; thr = t; }
+  }
+  for (let i = 0; i < d.length; i += 4) {
+    const v = d[i] > thr ? 255 : 0;
+    d[i] = d[i + 1] = d[i + 2] = v;
+  }
+  ctx.putImageData(img, 0, 0);
 }
 async function createOcrWorker() {
   const T = await loadScript(OCR_JS, 'Tesseract', 'OCRライブラリを読み込めません');
@@ -242,6 +284,33 @@ async function createOcrWorker() {
     langPath: OCR_LANG_DATA,
     logger: () => {}
   });
+}
+// OCR結果を「かけら」にする（単語ごとの位置を使う。位置が取れない場合は行単位）
+function ocrPieces(data, scale) {
+  const pieces = [];
+  const lines = [];
+  for (const b of (data && data.blocks) || []) for (const p of b.paragraphs || []) for (const l of p.lines || []) lines.push(l.words || []);
+  if (lines.length) {
+    for (const words of lines) {
+      let prev = '';
+      for (const w of words) {
+        const t = nfkc(w.text || '').trim();
+        if (!t) continue;
+        if (/[A-Za-z0-9]$/.test(prev) && /^[A-Za-z0-9]/.test(t)) pieces.push([' ']);
+        const bb = w.bbox;
+        pieces.push(bb ? [t, r1(bb.x0 / scale), r1(bb.y0 / scale), r1((bb.x1 - bb.x0) / scale), r1((bb.y1 - bb.y0) / scale)] : [t]);
+        prev = t;
+      }
+      pieces.push(['\n']);
+    }
+  } else {
+    for (const line of String((data && data.text) || '').split('\n')) {
+      const t = nfkc(line).trim();
+      if (t) pieces.push([t]);
+      pieces.push(['\n']);
+    }
+  }
+  return pieces;
 }
 function confirmOcr(targetCount, total) {
   return window.confirm(
@@ -257,10 +326,9 @@ async function setKeepAwake(on) {
 }
 
 // ---- PDF：全体の流れ --------------------------------------------------
-// 1) 全ページの文字データを読む  2) 文字が無かったページだけOCR  3) 合わせて保存用の本文を作る
+// 1) 全ページの文字データを読む  2) 文字が無かったページだけOCR  3) 本文と位置情報を作る
 async function extractPdf(buffer, progress = () => {}) {
-  const lib = await loadScript(PDFJS_BASE + 'pdf.min.js', 'pdfjsLib', 'PDF解析ライブラリを読み込めません');
-  lib.GlobalWorkerOptions.workerSrc = PDFJS_BASE + 'pdf.worker.min.js';
+  const lib = await ensurePdfJs();
   const pdf = await lib.getDocument({
     data: new Uint8Array(buffer),
     useSystemFonts: true,
@@ -270,21 +338,18 @@ async function extractPdf(buffer, progress = () => {}) {
   }).promise;
   try {
     const total = pdf.numPages;
-    const texts = new Array(total).fill('');
-    const info = new Array(total);
-
+    const pages = new Array(total);
     for (let n = 1; n <= total; n++) {
       progress(`文字データを確認中 ${n}/${total}ページ`);
       const page = await pdf.getPage(n);
       try {
         const r = await readTextLayer(page);
-        texts[n - 1] = r.text;
-        info[n - 1] = {items: r.itemCount, chars: r.chars, method: r.chars ? 'text' : 'none'};
+        pages[n - 1] = {pieces: r.pieces, chars: r.chars, method: r.chars ? 'text' : 'none'};
       } finally { page.cleanup(); }
     }
 
     const targets = [];
-    info.forEach((x, i) => { if (x.chars === 0) targets.push(i + 1); });
+    pages.forEach((x, i) => { if (x.chars === 0) targets.push(i + 1); });
     const ocrFailed = [];
     if (targets.length) {
       if (!confirmOcr(targets.length, total)) throw Error('OCRをキャンセルしたため保存しません');
@@ -298,10 +363,14 @@ async function extractPdf(buffer, progress = () => {}) {
           const page = await pdf.getPage(n);
           let canvas = null;
           try {
+            const vp1 = page.getViewport({scale: 1});
             canvas = await renderPageForOcr(page);
-            const r = await worker.recognize(canvas);
-            texts[n - 1] = compactCjkSpaces(normalizeText(r.data?.text || ''));
-            info[n - 1].method = 'ocr';
+            const scale = canvas.width / vp1.width;
+            const {data} = await worker.recognize(canvas, {}, {text: true, blocks: true});
+            const pieces = ocrPieces(data, scale);
+            const chars = countChars(pieceText(pieces));
+            if (chars > 0) pages[n - 1] = {pieces, chars, method: 'ocr'};
+            else ocrFailed.push(n);
           } catch (_) {
             ocrFailed.push(n);
           } finally {
@@ -315,14 +384,15 @@ async function extractPdf(buffer, progress = () => {}) {
       }
     }
 
-    const chars = texts.reduce((sum, t) => sum + countChars(t), 0);
+    const chars = pages.reduce((sum, p) => sum + (p.chars || 0), 0);
     if (chars === 0) throw Error(`文字を取得できませんでした（${total}ページ、文字データ・OCRとも0文字）`);
-    const textPages = info.filter(x => x.method === 'text').length;
-    const ocrPages = info.filter(x => x.method === 'ocr').length;
+    const textPages = pages.filter(p => p.method === 'text').length;
+    const ocrPages = pages.filter(p => p.method === 'ocr').length;
     let note = `抽出 ${chars}文字 / ${total}ページ（文字データ${textPages}ページ・OCR${ocrPages}ページ）`;
     if (ocrFailed.length) note += `・OCR失敗${ocrFailed.length}ページ（${ocrFailed.slice(0, 10).join(', ')}）`;
     return {
-      text: texts.map((t, i) => '【' + (i + 1) + 'ページ】\n' + t).join('\n\n'),
+      text: pages.map((p, i) => '【' + (i + 1) + 'ページ】\n' + pieceText(p.pieces)).join('\n\n'),
+      layout: pages.map((p, i) => ({n: i + 1, p: p.pieces})),
       note,
       method: ocrPages ? 'ocr' : 'text'
     };
@@ -331,11 +401,11 @@ async function extractPdf(buffer, progress = () => {}) {
   }
 }
 
-// ---- 資料の保存・一覧 -------------------------------------------------
+// ---- 資料の保存 -------------------------------------------------------
 async function saveDoc(file, result) {
   const id = file.name + '|' + file.size + '|' + file.lastModified;
   const old = await getOne('docs', id);
-  await put('docs', {
+  const rec = {
     id,
     name: file.name,
     size: file.size,
@@ -344,7 +414,10 @@ async function saveDoc(file, result) {
     text: result.text,
     note: result.note,
     method: result.method || ''
-  });
+  };
+  if (result.layout) rec.layout = result.layout;
+  if (result.blob) rec.blob = result.blob;
+  await put('docs', rec);
 }
 
 $('files').addEventListener('change', async e => {
@@ -367,68 +440,152 @@ $('files').addEventListener('change', async e => {
   renderDocs();
 });
 
-// 検索結果の「何ページ目か」「一致の数」を作る（本文中の【n ページ】の見出しから判定）
-function hitInfo(body, ix, term) {
-  const heads = [...body.slice(0, ix).matchAll(/【(\d+)ページ】/g)];
-  const page = heads.length ? heads[heads.length - 1][1] + 'ページ目' : '';
-  const count = body.toLowerCase().split(term).length - 1;
-  return [page, count > 1 ? '一致' + count + 'か所' : ''].filter(Boolean).join(' · ');
-}
-// 全文表示：検索語を黄色で囲む（最初の一致までスクロール）
-function highlightHtml(text, term) {
-  if (!term) return escapeHtml(text);
-  const lower = text.toLowerCase(), t = term.toLowerCase();
-  let out = '', i = 0, idx;
-  while ((idx = lower.indexOf(t, i)) >= 0) {
-    out += escapeHtml(text.slice(i, idx));
-    out += '<mark style="background:#ff8a00;color:#000;font-weight:700;padding:0 2px;border-radius:3px">' + escapeHtml(text.slice(idx, idx + t.length)) + '</mark>';
-    i = idx + t.length;
+// ---- 検索：ページ分け・完全一致・あいまい検索 ---------------------------------
+// 本文の「【n ページ】」の見出しでページに分ける。見出しがなければ全文を1ページとして扱う。
+function splitPages(text) {
+  const out = [];
+  const re = /【(\d+)ページ】\n/g;
+  let m, last = null;
+  while ((m = re.exec(text))) {
+    if (last) out.push({n: last.n, text: text.slice(last.end, m.index - 2)});   // 直前の「\n\n」を除く
+    last = {n: Number(m[1]), end: re.lastIndex};
   }
-  return out + escapeHtml(text.slice(i));
+  if (last) out.push({n: last.n, text: text.slice(last.end)});
+  else out.push({n: 0, text});
+  return out;
 }
-function openViewer(doc, term) {
-  let v = document.getElementById('viewer');
-  if (!v) {
-    v = document.createElement('div');
-    v.id = 'viewer';
-    v.style.cssText = 'position:fixed;inset:0;background:#141a23;z-index:50;overflow:auto;padding:16px;';
-    document.body.appendChild(v);
+// あいまい検索（近似文字列照合）：空白を無視し、誤字を許容する。許容数は語の長さで決める。
+function fuzzyRanges(T, term) {
+  const pat = term.replace(/\s+/g, '');
+  const m = pat.length;
+  if (!m) return [];
+  const k = m <= 2 ? 0 : m <= 5 ? 1 : 2;
+  const idx = [];
+  let C = '';
+  for (let i = 0; i < T.length; i++) {
+    if (!/\s/.test(T[i])) { C += T[i]; idx.push(i); }
   }
-  const text = nfkc(doc.text || doc.note || '本文なし');
-  v.innerHTML =
-    '<div class="row" style="margin-bottom:12px"><button class="primary" id="viewerClose">閉じる</button></div>' +
-    '<div class="name">' + escapeHtml(doc.name) + '</div>' +
-    '<div class="meta">' + (term ? '検索語「' + escapeHtml(term) + '」をオレンジ色で表示（最初の語のみ）' : '') + '</div>' +
-    '<div style="white-space:pre-wrap;line-height:1.7;font-size:16px;overflow-wrap:anywhere;margin-top:10px">' + highlightHtml(text, term) + '</div>';
-  v.style.display = 'block';
-  document.getElementById('viewerClose').onclick = () => { v.style.display = 'none'; };
-  const first = v.querySelector('mark');
-  if (first) first.scrollIntoView({block: 'center'});
+  const n = C.length;
+  let cost = new Array(m + 1), start = new Array(m + 1);
+  for (let i = 0; i <= m; i++) { cost[i] = i; start[i] = 0; }
+  const cand = [];
+  for (let j = 0; j < n; j++) {
+    const nc = new Array(m + 1), ns = new Array(m + 1);
+    nc[0] = 0; ns[0] = j;   // 語の先頭がこの位置から始まる
+    for (let i = 1; i <= m; i++) {
+      // 1文字目の一致は、今の位置(j)から始まる
+      let best = cost[i - 1] + (pat[i - 1] === C[j] ? 0 : 1), bs = i === 1 ? j : start[i - 1];
+      if (cost[i] + 1 < best) { best = cost[i] + 1; bs = start[i]; }
+      if (nc[i - 1] + 1 < best) { best = nc[i - 1] + 1; bs = ns[i - 1]; }
+      nc[i] = best; ns[i] = bs;
+    }
+    cost = nc; start = ns;
+    if (cost[m] <= k) cand.push({s: start[m], e: j + 1, c: cost[m]});
+  }
+  // 誤りが少なく、長い候補を優先し、重ならないものだけ残す
+  cand.sort((a, b) => (a.c - b.c) || ((b.e - b.s) - (a.e - a.s)) || (a.s - b.s));
+  const chosen = [];
+  for (const x of cand) {
+    if (chosen.every(y => x.e <= y.s || x.s >= y.e)) chosen.push(x);
+  }
+  chosen.sort((a, b) => a.s - b.s);
+  return chosen.map(x => [idx[x.s], idx[x.e - 1] + 1]);
+}
+// 語の一致箇所（[開始, 終了) の配列）。T は正規化済み・小文字の本文
+function termRanges(T, term, mode) {
+  if (!term) return [];
+  if (mode === 'fuzzy') return fuzzyRanges(T, term);
+  const r = [];
+  let i = 0;
+  while ((i = T.indexOf(term, i)) >= 0) { r.push([i, i + term.length]); i += term.length; }
+  return r;
+}
+// 資料がすべての語に当てはまるか調べ、一致箇所を返す（すべての語がないと null）
+function docHits(d, terms, mode) {
+  const nameN = nfkc(d.name).toLowerCase();
+  const pages = splitPages(String(d.text || '')).map(p => ({n: p.n, T: nfkc(p.text).toLowerCase(), hits: []}));
+  for (const term of terms) {
+    let found = termRanges(nameN, term, mode).length > 0;
+    for (const pg of pages) {
+      for (const [s, e] of termRanges(pg.T, term, mode)) {
+        pg.hits.push({s, e, term});
+        found = true;
+      }
+    }
+    if (!found) return null;
+  }
+  const hits = [];
+  for (const pg of pages) for (const h of pg.hits) hits.push({page: pg.n, s: h.s, e: h.e, term: h.term, T: pg.T});
+  hits.sort((a, b) => (a.page - b.page) || (a.s - b.s));
+  return {hits, pages};
 }
 
+// ---- 画面：検索モードの切替 -------------------------------------------
+function setupSearchMode() {
+  const q = $('query');
+  q.removeAttribute('oninput');
+  const bar = document.createElement('div');
+  bar.className = 'row';
+  bar.style.marginBottom = '10px';
+  bar.innerHTML = '<button id="modeExact">完全一致</button><button id="modeFuzzy">あいまい検索</button>';
+  q.insertAdjacentElement('beforebegin', bar);
+  const hint = document.createElement('p');
+  hint.id = 'modeHint';
+  hint.className = 'hint';
+  hint.style.margin = '6px 0 0';
+  q.insertAdjacentElement('afterend', hint);
+  const apply = () => {
+    $('modeExact').classList.toggle('active', searchMode === 'exact');
+    $('modeFuzzy').classList.toggle('active', searchMode === 'fuzzy');
+    $('modeHint').textContent = searchMode === 'exact'
+      ? '完全一致：入力した語をそのまま探します。'
+      : 'あいまい検索：OCRの誤字や表記のゆれを許して探します。結果が出ないときは検索ボタンを押してください。';
+  };
+  $('modeExact').onclick = () => { searchMode = 'exact'; apply(); renderDocs(); };
+  $('modeFuzzy').onclick = () => { searchMode = 'fuzzy'; apply(); renderDocs(); };
+  q.addEventListener('input', () => { if (searchMode === 'exact') renderDocs(); });
+  q.addEventListener('keydown', e => { if (e.key === 'Enter') renderDocs(); });
+  apply();
+}
+
+// ---- 画面：資料一覧 ---------------------------------------------------
 async function renderDocs() {
   try { await renderDocsInner(); } catch (e) { diag('資料一覧の表示でエラー: ' + e.message); }
 }
 async function renderDocsInner() {
   if (!db) return;
-  const q = nfkc($('query').value).trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const terms = nfkc($('query').value).trim().toLowerCase().split(/\s+/).filter(Boolean);
   const docs = (await getAll('docs')).sort((a, b) => b.added - a.added);
-  const found = docs.filter(d => {
-    const hay = nfkc(d.name + ' ' + (d.text || '')).toLowerCase();
-    return q.every(w => hay.includes(w));
-  });
-  $('docsList').innerHTML = `<p class="hint">${found.length}件表示 / 保存済み${docs.length}件</p>` + found.map(d => {
-    const body = nfkc(d.text || '');
-    const ix = q.length ? body.toLowerCase().indexOf(q[0]) : -1;
-    const snippet = ix >= 0 ? body.slice(Math.max(0, ix - 65), ix + 150) : body.slice(0, 180);
-    const where = ix >= 0 ? hitInfo(body, ix, q[0]) : '';
-    const pill = d.note ? `<span class="pill">${d.method === 'ocr' ? 'OCR抽出' : '抽出メモあり'}</span>` : '';
-    return `<div class="item"><div class="name">${escapeHtml(d.name)}</div>` +
-      `<div class="meta">${new Date(d.added).toLocaleString('ja-JP')} · ${Math.ceil(d.size / 1024)}KB ${pill}${where ? ' · ' + where : ''}</div>` +
-      `<div class="snippet">${escapeHtml(snippet || d.note || '本文を抽出できませんでした')}</div>` +
-      `<div class="row"><button class="small" data-action="view" data-id="${escapeHtml(d.id)}">本文を見る</button>` +
-      `<button class="small danger" data-action="delete" data-id="${escapeHtml(d.id)}">削除</button></div></div>`;
-  }).join('');
+  let shown = 0;
+  const cards = [];
+  for (const d of docs) {
+    const res = terms.length ? docHits(d, terms, searchMode) : {hits: [], pages: []};
+    if (!res) continue;
+    shown++;
+    cards.push(cardHtml(d, res, terms));
+  }
+  $('docsList').innerHTML =
+    `<p class="hint">${shown}件表示 / 保存済み${docs.length}件（${searchMode === 'fuzzy' ? 'あいまい検索' : '完全一致'}）</p>` +
+    cards.join('');
+}
+function cardHtml(d, res, terms) {
+  const pill = d.note ? `<span class="pill">${d.method === 'ocr' ? 'OCR抽出' : '抽出メモあり'}</span> ` : '';
+  const original = d.blob ? '<span class="pill">原本あり</span>' : '<span class="pill">原本なし</span>';
+  const pages = [...new Set(res.hits.map(h => h.page))];
+  const pageLabel = pages.slice(0, 8).map(n => n ? n + 'ページ' : '本文').join('、') + (pages.length > 8 ? '…' : '');
+  const hitLine = res.hits.length
+    ? `一致${res.hits.length}か所（${pageLabel}）`
+    : (terms.length ? '名前で一致' : '');
+  const first = res.hits[0];
+  const snippet = first
+    ? first.T.slice(Math.max(0, first.s - 60), first.e + 100)
+    : (d.note || '本文を抽出できませんでした');
+  return `<div class="item"><div class="name">${escapeHtml(d.name)}</div>` +
+    `<div class="meta">${new Date(d.added).toLocaleString('ja-JP')} · ${Math.ceil(d.size / 1024)}KB ${pill}${original}</div>` +
+    (hitLine ? `<div class="meta"><b>${escapeHtml(hitLine)}</b></div>` : '') +
+    `<div class="snippet">${escapeHtml(snippet)}</div>` +
+    `<div class="row"><button class="small" data-action="view" data-id="${escapeHtml(d.id)}">見る</button>` +
+    `<button class="small danger" data-action="delete" data-id="${escapeHtml(d.id)}">削除</button></div></div>`;
 }
 $('docsList').addEventListener('click', async e => {
   const b = e.target.closest('button[data-action]');
@@ -436,12 +593,194 @@ $('docsList').addEventListener('click', async e => {
   const id = b.dataset.id;
   if (b.dataset.action === 'delete') {
     if (confirm('この資料を削除しますか？')) { await del('docs', id); renderDocs(); }
-  } else {
-    const d = await getOne('docs', id);
-    const term = nfkc($('query').value).trim().toLowerCase().split(/\s+/).filter(Boolean)[0] || '';
-    if (d) openViewer(d, term);
+    return;
   }
+  const d = await getOne('docs', id);
+  if (!d) return;
+  const terms = nfkc($('query').value).trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const res = terms.length ? docHits(d, terms, searchMode) : null;
+  openViewer(d, res ? res.hits : [], res ? res.pages : []);
 });
+
+// ---- 画面：表示（原本・本文） ------------------------------------------
+function makeOverlay() {
+  const old = document.getElementById('viewer');
+  if (old) old.remove();
+  if (!document.getElementById('sv-style')) {
+    const st = document.createElement('style');
+    st.id = 'sv-style';
+    st.textContent =
+      '.sv-hit{position:absolute;background:rgba(255,138,0,.40);border:2px solid #ff8a00;box-sizing:border-box;pointer-events:none}' +
+      '.sv-cur{position:absolute;background:rgba(255,59,48,.45);border:3px solid #ff3b30;box-sizing:border-box;pointer-events:none}' +
+      'mark.hit{background:#ff8a00;color:#000;font-weight:700;border-radius:3px;padding:0 2px}' +
+      'mark.hit.cur{background:#ff3b30;color:#fff}';
+    document.head.appendChild(st);
+  }
+  const v = document.createElement('div');
+  v.id = 'viewer';
+  v.style.cssText = 'position:fixed;inset:0;background:#141a23;z-index:50;overflow:auto;padding:16px;-webkit-overflow-scrolling:touch;';
+  document.body.appendChild(v);
+  return v;
+}
+function barHtml(name, extra) {
+  return '<div class="row" style="margin-bottom:10px">' +
+    '<button class="primary" data-v="close">閉じる</button>' +
+    '<button data-v="prev">◀ 前の一致</button>' +
+    '<button data-v="next">次の一致 ▶</button></div>' +
+    (extra || '') +
+    '<div class="name">' + escapeHtml(name) + '</div>';
+}
+function openViewer(d, hits, pages) {
+  if (d.blob && d.layout) openOriginalViewer(d, hits);
+  else openTextViewer(d, hits, pages);
+}
+// 本文の表示（原本がない古い資料用。一致箇所をオレンジで囲む）
+function markedHtml(text, ranges) {
+  let out = '', pos = 0;
+  for (const h of [...ranges].sort((a, b) => a.s - b.s)) {
+    if (h.s < pos) continue;
+    out += escapeHtml(text.slice(pos, h.s)) + '<mark class="hit">' + escapeHtml(text.slice(h.s, h.e)) + '</mark>';
+    pos = h.e;
+  }
+  return out + escapeHtml(text.slice(pos));
+}
+function openTextViewer(d, hits) {
+  const v = makeOverlay();
+  const pages = splitPages(String(d.text || ''));
+  let body = '';
+  for (const pg of pages) {
+    const text = nfkc(pg.text);
+    const ph = hits.filter(h => h.page === pg.n).map(h => ({s: h.s, e: h.e}));
+    body += `<div class="meta" style="margin-top:12px"><b>${pg.n ? pg.n + 'ページ' : '本文'}</b></div>` +
+      `<div style="white-space:pre-wrap;line-height:1.7;font-size:16px;overflow-wrap:anywhere">${markedHtml(text, ph)}</div>`;
+  }
+  v.innerHTML = barHtml(d.name, '<div class="meta">原本が保存されていないため、本文を表示しています（一致○か所）</div>'.replace('○', hits.length)) + body;
+  let cur = -1;
+  const marks = () => v.querySelectorAll('mark.hit');
+  const go = delta => {
+    const ms = marks();
+    if (!ms.length) return;
+    cur = (cur + delta + ms.length) % ms.length;
+    ms.forEach(m => m.classList.remove('cur'));
+    ms[cur].classList.add('cur');
+    ms[cur].scrollIntoView({block: 'center'});
+  };
+  v.onclick = e => {
+    const b = e.target.closest('[data-v]');
+    if (!b) return;
+    if (b.dataset.v === 'close') v.remove();
+    else if (b.dataset.v === 'prev') go(-1);
+    else if (b.dataset.v === 'next') go(1);
+  };
+}
+// 原本PDFの表示（一致箇所を囲み、前後の一致・ページへ移動できる）
+async function openOriginalViewer(d, hits) {
+  const v = makeOverlay();
+  const st = {d, hits, idx: 0, page: hits.length ? hits[0].page : 1, total: 0, pdf: null};
+  const hitOptions = hits.map((h, i) =>
+    `<option value="${i}">${h.page}ページ：${escapeHtml(h.T.slice(Math.max(0, h.s - 20), h.e + 20))}</option>`).join('');
+  v.innerHTML = barHtml(d.name, '') +
+    '<div class="row" style="margin-bottom:8px"><button data-v="pprev">◀ 前のページ</button>' +
+    '<span id="pinfo" class="meta" style="flex:0 0 auto"></span><button data-v="pnext">次のページ ▶</button></div>' +
+    (hits.length
+      ? `<select id="hitsel" style="margin-bottom:10px">${hitOptions}</select><div class="meta" id="hitinfo"></div>`
+      : '<p class="hint">この資料では、検索語の一致箇所はありません。</p>') +
+    '<div id="pagewrap" style="position:relative;display:inline-block;max-width:100%;background:#fff"><canvas id="pcanvas" style="display:block"></canvas><div id="pover" style="position:absolute;left:0;top:0"></div></div>';
+  try {
+    const lib = await ensurePdfJs();
+    st.pdf = await lib.getDocument({
+      data: new Uint8Array(await d.blob.arrayBuffer()),
+      cMapUrl: PDFJS_BASE + 'cmaps/', cMapPacked: true,
+      standardFontDataUrl: PDFJS_BASE + 'standard_fonts/'
+    }).promise;
+    st.total = st.pdf.numPages;
+    await showPage(st);
+  } catch (err) {
+    diag('原本の表示でエラー: ' + err.message);
+    v.insertAdjacentHTML('beforeend', `<p class="hint">原本を表示できませんでした：${escapeHtml(err.message)}</p>`);
+  }
+  v.onclick = async e => {
+    const b = e.target.closest('[data-v]');
+    if (!b) return;
+    const a = b.dataset.v;
+    if (a === 'close') { v.remove(); try { await st.pdf?.destroy(); } catch (_) {} return; }
+    if (a === 'prev' || a === 'next') {
+      if (!st.hits.length) return;
+      st.idx = (st.idx + (a === 'next' ? 1 : -1) + st.hits.length) % st.hits.length;
+      st.page = st.hits[st.idx].page;
+      await showPage(st);
+    } else if (a === 'pprev' || a === 'pnext') {
+      const np = st.page + (a === 'pnext' ? 1 : -1);
+      if (np < 1 || np > st.total) return;
+      st.page = np;
+      const i = st.hits.findIndex(h => h.page === np);
+      if (i >= 0) st.idx = i;
+      await showPage(st);
+    }
+  };
+  v.onchange = async e => {
+    if (e.target.id !== 'hitsel') return;
+    st.idx = Number(e.target.value);
+    st.page = st.hits[st.idx].page;
+    await showPage(st);
+  };
+}
+// 原本の1ページを描画し、そのページの一致箇所を重ねる
+async function showPage(st) {
+  const page = await st.pdf.getPage(st.page);
+  const vp1 = page.getViewport({scale: 1});
+  const cssW = Math.min(window.innerWidth - 40, 900);
+  const fit = cssW / vp1.width;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const vp = page.getViewport({scale: fit * dpr});
+  const canvas = $('pcanvas');
+  canvas.width = Math.floor(vp.width);
+  canvas.height = Math.floor(vp.height);
+  canvas.style.width = cssW + 'px';
+  canvas.style.height = (vp1.height * fit) + 'px';
+  try {
+    await page.render({canvasContext: canvas.getContext('2d'), viewport: vp}).promise;
+  } catch (_) { /* 連続で切り替えたときの描画の取り消しは無視 */ }
+  page.cleanup();
+
+  const over = $('pover');
+  over.style.width = cssW + 'px';
+  over.style.height = (vp1.height * fit) + 'px';
+  const lp = (st.d.layout || []).find(p => p.n === st.page);
+  let html = '';
+  st.hits.forEach((h, i) => {
+    if (h.page !== st.page) return;
+    for (const [x, y, w, hh] of rectsFor(lp, h.s, h.e)) {
+      html += `<div class="${i === st.idx ? 'sv-cur' : 'sv-hit'}" style="left:${x * fit}px;top:${y * fit}px;width:${w * fit}px;height:${hh * fit}px"></div>`;
+    }
+  });
+  over.innerHTML = html;
+  $('pinfo').textContent = `${st.page}ページ / ${st.total}ページ`;
+  if (st.hits.length) {
+    const sel = $('hitsel');
+    if (sel) sel.value = String(st.idx);
+    const info = $('hitinfo');
+    if (info) info.textContent = `一致 ${st.idx + 1} / ${st.hits.length}`;
+    const cur = over.querySelector('.sv-cur');
+    if (cur) cur.scrollIntoView({block: 'center'});
+  }
+}
+// 原本の位置：一致範囲 [s,e) を、各かけらの位置から囲む四角（原本の1倍サイズ）に変換
+function rectsFor(lp, s, e) {
+  const out = [];
+  if (!lp) return out;
+  let off = 0;
+  for (const p of lp.p) {
+    const len = p[0].length;
+    const a = Math.max(s, off), b = Math.min(e, off + len);
+    if (p.length >= 5 && len > 0 && b > a) {
+      out.push([p[1] + p[3] * (a - off) / len, p[2], p[3] * (b - a) / len, p[4]]);
+    }
+    off += len;
+    if (off >= e) break;
+  }
+  return out;
+}
 
 // ---- 予定 -------------------------------------------------------------
 async function addEvent() {
@@ -501,10 +840,15 @@ function calendarFile(x) {
     'text/calendar');
 }
 
-// ---- バックアップ（形式はv0.6と同じversion 1のJSON） --------------------
+// ---- バックアップ（版1のJSON形式。原本PDFは含めない） --------------------
 async function exportBackup() {
+  alert('原本PDFはバックアップに含まれません。原本はこの端末内に残ります。');
+  const docs = (await getAll('docs')).map(d => {
+    const {blob, ...rest} = d;   // 原本は形式が大きいため含めない
+    return rest;
+  });
   download('校内資料検索バックアップ-' + new Date().toISOString().slice(0, 10) + '.json',
-    JSON.stringify({version: 1, docs: await getAll('docs'), events: await getAll('events')}), 'application/json');
+    JSON.stringify({version: 1, docs, events: await getAll('events')}), 'application/json');
 }
 $('restore').addEventListener('change', async e => {
   try {
@@ -512,8 +856,15 @@ $('restore').addEventListener('change', async e => {
     if (!f) return;
     const data = JSON.parse(await f.text());
     if (data.version !== 1 || !Array.isArray(data.docs) || !Array.isArray(data.events)) throw Error('対応していないバックアップです');
-    if (!confirm(`資料${data.docs.length}件・予定${data.events.length}件を復元しますか？\n同じIDの既存データは上書きされます。`)) return;
-    for (const d of data.docs) await put('docs', d);
+    if (!confirm(`資料${data.docs.length}件・予定${data.events.length}件を復元しますか？\n同じIDの既存データは上書きされます（既存の原本は残します）。`)) return;
+    for (const d of data.docs) {
+      const old = await getOne('docs', d.id);
+      if (old) {
+        if (!d.blob && old.blob) d.blob = old.blob;      // 原本を消さない
+        if (!d.layout && old.layout) d.layout = old.layout;
+      }
+      await put('docs', d);
+    }
     for (const x of data.events) await put('events', x);
     alert('復元しました');
     renderDocs();
@@ -533,11 +884,11 @@ async function storageInfo() {
 }
 
 // ---- 起動 -------------------------------------------------------------
-// v0.6にあった「起動時に旧PDFの本文を消す処理」は、既存データ保護のため削除しました。
 $('docsList').innerHTML = '<p class="hint">端末内の保存領域を準備中…</p>';
 init().then(async () => {
   diag('データベース接続: OK');
   try { navigator.storage?.persist?.(); } catch (_) {}
+  setupSearchMode();
   renderDocs();
   renderEvents();
   try {
