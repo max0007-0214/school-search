@@ -613,22 +613,25 @@ function makeOverlay() {
       '.sv-hit{position:absolute;background:rgba(255,138,0,.40);border:2px solid #ff8a00;box-sizing:border-box;pointer-events:none}' +
       '.sv-cur{position:absolute;background:rgba(255,59,48,.45);border:3px solid #ff3b30;box-sizing:border-box;pointer-events:none}' +
       'mark.hit{background:#ff8a00;color:#000;font-weight:700;border-radius:3px;padding:0 2px}' +
-      'mark.hit.cur{background:#ff3b30;color:#fff}';
+      'mark.hit.cur{background:#ff3b30;color:#fff}' +
+      '.sv-top{flex:none;background:#1b2532;border-bottom:1px solid #435369;padding:10px 12px;position:relative;z-index:2}' +
+      '.sv-body{flex:1 1 auto;overflow:auto;padding:12px;-webkit-overflow-scrolling:touch}';
     document.head.appendChild(st);
   }
   const v = document.createElement('div');
   v.id = 'viewer';
-  v.style.cssText = 'position:fixed;inset:0;background:#141a23;z-index:50;overflow:auto;padding:16px;-webkit-overflow-scrolling:touch;';
+  v.style.cssText = 'position:fixed;inset:0;background:#141a23;z-index:50;display:flex;flex-direction:column;overflow:hidden;';
   document.body.appendChild(v);
   return v;
 }
+// 上部に固定するボタン（閉じる・前の一致・次の一致）
 function barHtml(name, extra) {
-  return '<div class="row" style="margin-bottom:10px">' +
-    '<button class="primary" data-v="close">閉じる</button>' +
+  return '<div class="sv-top">' +
+    '<div class="row" style="margin-bottom:6px"><button class="primary" data-v="close">閉じる</button>' +
     '<button data-v="prev">◀ 前の一致</button>' +
     '<button data-v="next">次の一致 ▶</button></div>' +
     (extra || '') +
-    '<div class="name">' + escapeHtml(name) + '</div>';
+    '<div class="name">' + escapeHtml(name) + '</div></div>';
 }
 function openViewer(d, hits, pages) {
   if (d.blob && d.layout) openOriginalViewer(d, hits);
@@ -654,7 +657,8 @@ function openTextViewer(d, hits) {
     body += `<div class="meta" style="margin-top:12px"><b>${pg.n ? pg.n + 'ページ' : '本文'}</b></div>` +
       `<div style="white-space:pre-wrap;line-height:1.7;font-size:16px;overflow-wrap:anywhere">${markedHtml(text, ph)}</div>`;
   }
-  v.innerHTML = barHtml(d.name, '<div class="meta">原本が保存されていないため、本文を表示しています（一致○か所）</div>'.replace('○', hits.length)) + body;
+  v.innerHTML = barHtml(d.name, '<div class="meta">原本が保存されていないため、本文を表示しています（一致' + hits.length + 'か所）</div>') +
+    '<div class="sv-body">' + body + '</div>';
   let cur = -1;
   const marks = () => v.querySelectorAll('mark.hit');
   const go = delta => {
@@ -679,13 +683,13 @@ async function openOriginalViewer(d, hits) {
   const st = {d, hits, idx: 0, page: hits.length ? hits[0].page : 1, total: 0, pdf: null};
   const hitOptions = hits.map((h, i) =>
     `<option value="${i}">${h.page}ページ：${escapeHtml(h.T.slice(Math.max(0, h.s - 20), h.e + 20))}</option>`).join('');
-  v.innerHTML = barHtml(d.name, '') +
+  v.innerHTML = barHtml(d.name, '') + '<div class="sv-body">' +
     '<div class="row" style="margin-bottom:8px"><button data-v="pprev">◀ 前のページ</button>' +
     '<span id="pinfo" class="meta" style="flex:0 0 auto"></span><button data-v="pnext">次のページ ▶</button></div>' +
     (hits.length
       ? `<select id="hitsel" style="margin-bottom:10px">${hitOptions}</select><div class="meta" id="hitinfo"></div>`
       : '<p class="hint">この資料では、検索語の一致箇所はありません。</p>') +
-    '<div id="pagewrap" style="position:relative;display:inline-block;max-width:100%;background:#fff"><canvas id="pcanvas" style="display:block"></canvas><div id="pover" style="position:absolute;left:0;top:0"></div></div>';
+    '<div id="pagewrap" style="position:relative;display:inline-block;max-width:100%;background:#fff"><canvas id="pcanvas" style="display:block"></canvas><div id="pover" style="position:absolute;left:0;top:0"></div></div></div>';
   try {
     const lib = await ensurePdfJs();
     st.pdf = await lib.getDocument({
