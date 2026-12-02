@@ -1,5 +1,5 @@
 'use strict';
-// 校内資料検索 v0.8
+// 校内資料検索 v0.8.2（一致箇所を蛍光ペン風の半透明オレンジで表示）
 // 既存のIndexedDB（school-search-local-v1 / docs・events）は名前も構造も変えない。
 // 追加項目：原本PDF（blob）と位置情報（layout）を新しく取り込んだ資料にだけ保存する。
 // 通信：資料の内容は送信しない。PDF解析・OCRのプログラムだけをCDNから読み込む。
@@ -24,6 +24,7 @@ const diagBox = (() => {
   return el;
 })();
 function diag(msg) { diagBox.textContent += msg + '\n'; }
+diag('app.js v0.8.2');
 window.addEventListener('error', e => diag('エラー: ' + (e.message || e.type)));
 window.addEventListener('unhandledrejection', e => diag('エラー(非同期): ' + ((e.reason && e.reason.message) || e.reason)));
 
@@ -619,8 +620,8 @@ function makeOverlay() {
     const st = document.createElement('style');
     st.id = 'sv-style';
     st.textContent =
-      '.sv-hit{position:absolute;background:transparent;border:3px solid #ff8a00;border-radius:3px;box-sizing:border-box;pointer-events:none}' +
-      '.sv-cur{position:absolute;background:transparent;border:4px solid #ff1a1a;border-radius:3px;box-shadow:0 0 0 2px #fff;box-sizing:border-box;pointer-events:none}' +
+      '.sv-hit{position:absolute;background:rgba(255,140,0,.38);border-radius:1px;pointer-events:none}' +
+      '.sv-cur{position:absolute;background:rgba(255,120,0,.58);border-radius:1px;pointer-events:none}' +
       'mark.hit{background:#ff8a00;color:#000;font-weight:700;border-radius:3px;padding:0 2px}' +
       'mark.hit.cur{background:#ff3b30;color:#fff}' +
       '.sv-top{flex:none;background:#1b2532;border-bottom:1px solid #435369;padding:10px 12px;position:relative;z-index:2}' +
@@ -793,7 +794,27 @@ function rectsFor(lp, s, e) {
     off += len;
     if (off >= e) break;
   }
-  return out;
+  return mergeRects(out);
+}
+// 同じ行で隣り合う四角を1つにまとめ、少しだけ余白をつける（OCRは1文字ずつの枠になることがある）
+function mergeRects(rs) {
+  const out = [];
+  for (const r of rs) {
+    const l = out[out.length - 1];
+    if (l) {
+      const hMax = Math.max(l[3], r[3]);
+      const sameLine = Math.abs((l[1] + l[3] / 2) - (r[1] + r[3] / 2)) < hMax * 0.6;
+      const gap = r[0] - (l[0] + l[2]);
+      if (sameLine && gap < hMax * 1.2 && gap > -hMax * 2) {
+        const x0 = Math.min(l[0], r[0]), y0 = Math.min(l[1], r[1]);
+        const x1 = Math.max(l[0] + l[2], r[0] + r[2]), y1 = Math.max(l[1] + l[3], r[1] + r[3]);
+        l[0] = x0; l[1] = y0; l[2] = x1 - x0; l[3] = y1 - y0;
+        continue;
+      }
+    }
+    out.push(r.slice());
+  }
+  return out.map(r => [r[0] - 1, r[1] - 1, r[2] + 2, r[3] + 2]);
 }
 
 // ---- 予定 -------------------------------------------------------------
