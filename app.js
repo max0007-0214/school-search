@@ -1,5 +1,5 @@
 'use strict';
-// 校内資料検索 v0.8.5（蛍光ペン風の半透明オレンジ／OCRの位置を1文字ずつに／画面下の版表示を自動更新／マーカーを薄く）
+// 校内資料検索 v0.8.6（蛍光ペン風の半透明オレンジ／OCRの位置を1文字ずつに／画面下の版表示を自動更新／マーカーの範囲拡大・他の一致は水色）
 // 既存のIndexedDB（school-search-local-v1 / docs・events）は名前も構造も変えない。
 // 追加項目：原本PDF（blob）と位置情報（layout）を新しく取り込んだ資料にだけ保存する。
 // 通信：資料の内容は送信しない。PDF解析・OCRのプログラムだけをCDNから読み込む。
@@ -24,10 +24,10 @@ const diagBox = (() => {
   return el;
 })();
 function diag(msg) { diagBox.textContent += msg + '\n'; }
-diag('app.js v0.8.5');
+diag('app.js v0.8.6');
 // 画面下の版表示を、このファイルの版に合わせる（index.htmlを触らずに、更新の確認ができるように）
 (function () {
-  const V = 'v0.8.5（蛍光ペン・位置修正）';
+  const V = 'v0.8.6（蛍光ペン・位置修正）';
   const go = () => {
     for (const el of document.querySelectorAll('footer, footer *, p, div, small, span')) {
       if (el.children.length === 0 && /端末内保存版\s*v\d/.test(el.textContent)) {
@@ -646,7 +646,7 @@ function makeOverlay() {
     const st = document.createElement('style');
     st.id = 'sv-style';
     st.textContent =
-      '.sv-hit{position:absolute;background:rgba(255,170,0,.20);mix-blend-mode:multiply;border-radius:1px;pointer-events:none}' +
+      '.sv-hit{position:absolute;background:rgba(0,170,255,.20);mix-blend-mode:multiply;border-radius:1px;pointer-events:none}' +
       '.sv-cur{position:absolute;background:rgba(255,140,0,.30);mix-blend-mode:multiply;border-radius:1px;pointer-events:none}' +
       'mark.hit{background:#ff8a00;color:#000;font-weight:700;border-radius:3px;padding:0 2px}' +
       'mark.hit.cur{background:#ff3b30;color:#fff}' +
@@ -791,7 +791,9 @@ async function showPage(st) {
   st.hits.forEach((h, i) => {
     if (h.page !== st.page) return;
     for (const [x, y, w, hh] of rectsFor(lp, h.s, h.e)) {
-      html += `<div class="${i === st.idx ? 'sv-cur' : 'sv-hit'}" style="left:${x * fit}px;top:${y * fit}px;width:${w * fit}px;height:${hh * fit}px"></div>`;
+      // 塗る範囲を、文字より上下左右に広げる（他の文字にかかってもよい）
+      const px = hh * 0.35, py = hh * 0.3;
+      html += `<div class="${i === st.idx ? 'sv-cur' : 'sv-hit'}" style="left:${(x - px) * fit}px;top:${(y - py) * fit}px;width:${(w + px * 2) * fit}px;height:${(hh + py * 2) * fit}px"></div>`;
     }
   });
   over.innerHTML = html;
