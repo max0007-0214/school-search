@@ -367,6 +367,45 @@ $('files').addEventListener('change', async e => {
   renderDocs();
 });
 
+// 検索結果の「何ページ目か」「一致の数」を作る（本文中の【n ページ】の見出しから判定）
+function hitInfo(body, ix, term) {
+  const heads = [...body.slice(0, ix).matchAll(/【(\d+)ページ】/g)];
+  const page = heads.length ? heads[heads.length - 1][1] + 'ページ目' : '';
+  const count = body.toLowerCase().split(term).length - 1;
+  return [page, count > 1 ? '一致' + count + 'か所' : ''].filter(Boolean).join(' · ');
+}
+// 全文表示：検索語を黄色で囲む（最初の一致までスクロール）
+function highlightHtml(text, term) {
+  if (!term) return escapeHtml(text);
+  const lower = text.toLowerCase(), t = term.toLowerCase();
+  let out = '', i = 0, idx;
+  while ((idx = lower.indexOf(t, i)) >= 0) {
+    out += escapeHtml(text.slice(i, idx));
+    out += '<mark style="background:#ff8a00;color:#000;font-weight:700;padding:0 2px;border-radius:3px">' + escapeHtml(text.slice(idx, idx + t.length)) + '</mark>';
+    i = idx + t.length;
+  }
+  return out + escapeHtml(text.slice(i));
+}
+function openViewer(doc, term) {
+  let v = document.getElementById('viewer');
+  if (!v) {
+    v = document.createElement('div');
+    v.id = 'viewer';
+    v.style.cssText = 'position:fixed;inset:0;background:#141a23;z-index:50;overflow:auto;padding:16px;';
+    document.body.appendChild(v);
+  }
+  const text = nfkc(doc.text || doc.note || '本文なし');
+  v.innerHTML =
+    '<div class="row" style="margin-bottom:12px"><button class="primary" id="viewerClose">閉じる</button></div>' +
+    '<div class="name">' + escapeHtml(doc.name) + '</div>' +
+    '<div class="meta">' + (term ? '検索語「' + escapeHtml(term) + '」をオレンジ色で表示（最初の語のみ）' : '') + '</div>' +
+    '<div style="white-space:pre-wrap;line-height:1.7;font-size:16px;overflow-wrap:anywhere;margin-top:10px">' + highlightHtml(text, term) + '</div>';
+  v.style.display = 'block';
+  document.getElementById('viewerClose').onclick = () => { v.style.display = 'none'; };
+  const first = v.querySelector('mark');
+  if (first) first.scrollIntoView({block: 'center'});
+}
+
 async function renderDocs() {
   try { await renderDocsInner(); } catch (e) { diag('資料一覧の表示でエラー: ' + e.message); }
 }
@@ -382,9 +421,10 @@ async function renderDocsInner() {
     const body = nfkc(d.text || '');
     const ix = q.length ? body.toLowerCase().indexOf(q[0]) : -1;
     const snippet = ix >= 0 ? body.slice(Math.max(0, ix - 65), ix + 150) : body.slice(0, 180);
+    const where = ix >= 0 ? hitInfo(body, ix, q[0]) : '';
     const pill = d.note ? `<span class="pill">${d.method === 'ocr' ? 'OCR抽出' : '抽出メモあり'}</span>` : '';
     return `<div class="item"><div class="name">${escapeHtml(d.name)}</div>` +
-      `<div class="meta">${new Date(d.added).toLocaleString('ja-JP')} · ${Math.ceil(d.size / 1024)}KB ${pill}</div>` +
+      `<div class="meta">${new Date(d.added).toLocaleString('ja-JP')} · ${Math.ceil(d.size / 1024)}KB ${pill}${where ? ' · ' + where : ''}</div>` +
       `<div class="snippet">${escapeHtml(snippet || d.note || '本文を抽出できませんでした')}</div>` +
       `<div class="row"><button class="small" data-action="view" data-id="${escapeHtml(d.id)}">本文を見る</button>` +
       `<button class="small danger" data-action="delete" data-id="${escapeHtml(d.id)}">削除</button></div></div>`;
@@ -398,7 +438,8 @@ $('docsList').addEventListener('click', async e => {
     if (confirm('この資料を削除しますか？')) { await del('docs', id); renderDocs(); }
   } else {
     const d = await getOne('docs', id);
-    if (d) alert((d.text || d.note || '本文なし').slice(0, 12000));
+    const term = nfkc($('query').value).trim().toLowerCase().split(/\s+/).filter(Boolean)[0] || '';
+    if (d) openViewer(d, term);
   }
 });
 
