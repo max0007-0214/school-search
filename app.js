@@ -1,5 +1,5 @@
 'use strict';
-// 校内資料検索 v0.8.2（一致箇所を蛍光ペン風の半透明オレンジで表示）
+// 校内資料検索 v0.8.4（蛍光ペン風の半透明オレンジ／OCRの位置を1文字ずつに／画面下の版表示を自動更新）
 // 既存のIndexedDB（school-search-local-v1 / docs・events）は名前も構造も変えない。
 // 追加項目：原本PDF（blob）と位置情報（layout）を新しく取り込んだ資料にだけ保存する。
 // 通信：資料の内容は送信しない。PDF解析・OCRのプログラムだけをCDNから読み込む。
@@ -24,7 +24,20 @@ const diagBox = (() => {
   return el;
 })();
 function diag(msg) { diagBox.textContent += msg + '\n'; }
-diag('app.js v0.8.2');
+diag('app.js v0.8.4');
+// 画面下の版表示を、このファイルの版に合わせる（index.htmlを触らずに、更新の確認ができるように）
+(function () {
+  const V = 'v0.8.4（蛍光ペン・位置修正）';
+  const go = () => {
+    for (const el of document.querySelectorAll('footer, footer *, p, div, small, span')) {
+      if (el.children.length === 0 && /端末内保存版\s*v\d/.test(el.textContent)) {
+        el.textContent = el.textContent.replace(/v\d+\.\d+(\.\d+)?[^\s]*(（[^）]*）)?/, V);
+        break;
+      }
+    }
+  };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', go); else go();
+})();
 window.addEventListener('error', e => diag('エラー: ' + (e.message || e.type)));
 window.addEventListener('unhandledrejection', e => diag('エラー(非同期): ' + ((e.reason && e.reason.message) || e.reason)));
 
@@ -298,8 +311,21 @@ function ocrPieces(data, scale) {
         const t = nfkc(w.text || '').trim();
         if (!t) continue;
         if (/[A-Za-z0-9]$/.test(prev) && /^[A-Za-z0-9]/.test(t)) pieces.push([' ']);
-        const bb = w.bbox;
-        pieces.push(bb ? [t, r1(bb.x0 / scale), r1(bb.y0 / scale), r1((bb.x1 - bb.x0) / scale), r1((bb.y1 - bb.y0) / scale)] : [t]);
+        // 1文字ずつの位置が取れるときは、それを使う（単語の幅を文字数で割る方法は、表のように
+        // 文字の間隔が一定でない場合に、枠が文字からずれるため）
+        const sy = (w.symbols || []).filter(x => x && x.bbox && x.text);
+        const joined = sy.map(x => nfkc(x.text)).join('').replace(/\s/g, '');
+        if (sy.length && joined === t.replace(/\s/g, '')) {
+          for (const x of sy) {
+            const ct = nfkc(x.text).trim();
+            if (!ct) continue;
+            const b = x.bbox;
+            pieces.push([ct, r1(b.x0 / scale), r1(b.y0 / scale), r1((b.x1 - b.x0) / scale), r1((b.y1 - b.y0) / scale)]);
+          }
+        } else {
+          const bb = w.bbox;
+          pieces.push(bb ? [t, r1(bb.x0 / scale), r1(bb.y0 / scale), r1((bb.x1 - bb.x0) / scale), r1((bb.y1 - bb.y0) / scale)] : [t]);
+        }
         prev = t;
       }
       pieces.push(['\n']);
