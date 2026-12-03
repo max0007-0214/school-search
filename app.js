@@ -1,5 +1,5 @@
 'use strict';
-// 校内資料検索 v0.8.13（蛍光ペン風の半透明オレンジ／OCRの位置を1文字ずつに／画面下の版表示を自動更新／予定拾いの改善）
+// 校内資料検索 v0.8.15（蛍光ペン風の半透明オレンジ／OCRの位置を1文字ずつに／画面下の版表示を自動更新／予定拾いの改善）
 // 既存のIndexedDB（school-search-local-v1 / docs・events）は名前も構造も変えない。
 // 追加項目：原本PDF（blob）と位置情報（layout）を新しく取り込んだ資料にだけ保存する。
 // 通信：資料の内容は送信しない。PDF解析・OCRのプログラムだけをCDNから読み込む。
@@ -24,10 +24,10 @@ const diagBox = (() => {
   return el;
 })();
 function diag(msg) { diagBox.textContent += msg + '\n'; }
-diag('app.js v0.8.13');
+diag('app.js v0.8.15');
 // 画面下の版表示を、このファイルの版に合わせる（index.htmlを触らずに、更新の確認ができるように）
 (function () {
-  const V = 'v0.8.13（2行の予定名をまとめる）';
+  const V = 'v0.8.15（時刻つき日程表から拾う）';
   const go = () => {
     for (const el of document.querySelectorAll('footer, footer *, p, div, small, span')) {
       if (el.children.length === 0 && /端末内保存版\s*v\d/.test(el.textContent)) {
@@ -901,7 +901,7 @@ async function renderEventsInner() {
   const all = (await getAll('events')).sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time));
   $('eventsList').innerHTML = all
     .filter(x => (x.date + ' ' + x.title + ' ' + x.note).toLowerCase().includes(q))
-    .map(x => `<div class="item"><div class="name">${escapeHtml(x.date)} ${escapeHtml(x.time)}　${escapeHtml(x.title)}</div>` +
+    .map(x => `<div class="item"><div class="name">${escapeHtml(x.date)} ${escapeHtml(x.time)}${x.end ? '〜' + escapeHtml(x.end) : ''}　${escapeHtml(x.title)}</div>` +
       `<div class="snippet">${escapeHtml(x.note)}</div>` +
       `<div class="row"><button class="small" data-action="calendar" data-id="${escapeHtml(x.id)}">カレンダーに追加</button>` +
       `<button class="small danger" data-action="delete" data-id="${escapeHtml(x.id)}">削除</button></div></div>`)
@@ -925,7 +925,7 @@ function setupExtractPanel() {
   const div = document.createElement('div');
   div.className = 'panel';
   div.innerHTML = '<h2>資料から予定を拾う</h2>' +
-    '<p class="hint">資料の本文から日付を探し、行事の日付を探し、同じ行（なければ直前の行）の文字を予定名にします。会議・起案の日時、毎日の連絡（来校・閉舎）、祝日は、初期設定では除きます。行事計画表（カレンダー形式）のページだけを、文字と線の位置から拾います。普通の文章のページは、誤りが多いため、初期設定では拾いません。確認・修正してから登録できます。</p>' +
+    '<p class="hint">資料の本文から日付を探し、行事の日付を探し、同じ行（なければ直前の行）の文字を予定名にします。会議・起案の日時、毎日の連絡（来校・閉舎）、祝日は、初期設定では除きます。行事計画表（カレンダー形式）と、時刻つきの日程表（8:40～9:30 などと並ぶもの）を拾います。普通の文章のページは、誤りが多いため、初期設定では拾いません。確認・修正してから登録できます。</p>' +
     '<select id="xDoc"></select>' +
     '<input id="xPages" inputmode="numeric" placeholder="対象ページ（例：2 または 1-3,5）空欄＝全ページ" style="margin-top:9px">' +
     '<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="xTxt" style="width:22px;height:22px"> 表以外の文章からも拾う（誤りが多い）</label>' +
@@ -999,7 +999,7 @@ function gridExtract(pieces, yearOf, hl) {
   }
   let titleMonth = 0, titleY = 0;
   if (!heads.length) {
-    const ts = segs.filter(s => /\d{1,2}月/.test(s.t) && s.t.length >= 4).sort((a, b) => a.cy - b.cy)[0];
+    const ts = segs.filter(s => /\d{1,2}月/.test(s.t) && /行事|計画|予定/.test(s.t)).sort((a, b) => a.cy - b.cy)[0];
     if (ts) titleMonth = parseInt(/(\d{1,2})月/.exec(ts.t)[1], 10);
   }
   for (const s of segs) {
@@ -1075,6 +1075,7 @@ function gridExtract(pieces, yearOf, hl) {
       }
       if (start + cells.length > N) cells = cells.slice(0, N - start);
       if (!cells.length) continue;
+      if (heads.length && start + cells.length < N - 2) continue;   // 1か月分の枠がそろわない列は、表ではないとみなす
       const lastY = cells[cells.length - 1].y1;
       // この列の文字だけで、改めて行ごとのかたまりを作る（隣の列の文字と混ざらないように）
       const csegs = [];
@@ -1112,7 +1113,11 @@ function gridExtract(pieces, yearOf, hl) {
       try { diag(`行事表 ${c.m}月：枠${cells.length}個／月は${N}日`); } catch (_) {}
     }
     // 横に並んだ列の日数の合計が、その月の日数に合わないときは、日付が不確かとして印を付ける
-    if (!heads.length && C.length && offset !== daysIn(yearOf(titleMonth, titleY), titleMonth)) res.forEach(r => { r.low = true; });
+    if (!heads.length) {
+      const diff = Math.abs(offset - daysIn(yearOf(titleMonth, titleY), titleMonth));
+      if (diff > 2) return [];   // 日数が合わない＝日ごとの表ではない（時刻表など）
+      if (diff > 0) res.forEach(r => { r.low = true; });
+    }
     return res;
   };
   const viaLines = byLines();
@@ -1167,6 +1172,41 @@ function gridExtract(pieces, yearOf, hl) {
 const OFF_RE = /会議|委員会|打合せ|打ち合わせ|協議|連絡会|検討会|運営会|起案|作成日|発行日|施行日|決裁|受付日|文書番号/;
 const ROUTINE_RE = /来校|閉舎|寄宿舎部会|^(敬老の日|国民の祝日|海の日|スポーツの日|勤労感謝の日|文化の日|成人の日|春分の日|秋分の日|山の日|体育の日|みどりの日|憲法記念日|こどもの日|昭和の日|建国記念の日|天皇誕生日|休日)$/;
 function normLine(l) { return nfkc(l).replace(/\s+/g, ''); }
+// 時刻つきの日程表から、時刻・終了時刻つきの予定を拾う
+function timeSchedule(text, yearFor) {
+  const z = n => String(n).padStart(2, '0');
+  const fixMin = t => t.replace(/[OoＯ]/g, '0');
+  let date = '', section = '';
+  const out = [];
+  for (const raw of String(text).split('\n')) {
+    const L = nfkc(raw).replace(/\s+/g, '');
+    if (!L) continue;
+    const tm = /^(\d{1,2})[:：]([0-9OoＯ]{2})(?:[^\d:：]{0,2}(\d{1,2})[:：]([0-9OoＯ]{2}))?(.*)$/.exec(L);
+    if (tm) {
+      if (!date) continue;
+      const h1 = Number(tm[1]), m1 = Number(fixMin(tm[2]));
+      if (h1 > 23 || m1 > 59) continue;
+      let end = '';
+      if (tm[3] !== undefined) {
+        const h2 = Number(tm[3]), m2 = Number(fixMin(tm[4]));
+        if (h2 <= 23 && m2 <= 59 && (h2 * 60 + m2) > (h1 * 60 + m1)) end = z(h2) + ':' + z(m2);
+      }
+      let title = tm[5].replace(/^[～〜~\-ー―:：\s<>＜＞]+/, '').replace(/^[てとンCcへ]{1,2}(?=[一-龥])/, '').replace(/[\s_~～]+$/, '').trim();
+      if ((title.match(/[一-龥ぁ-んァ-ヶA-Za-z]/g) || []).length < 2) continue;
+      out.push({date, time: z(h1) + ':' + z(m1), end, title: (section ? section + ' ' : '') + title.slice(0, 40)});
+      continue;
+    }
+    const dm = /(\d{1,2})月(\d{1,2})日/.exec(L);
+    if (dm && L.length <= 24) {
+      const m = Number(dm[1]), d = Number(dm[2]);
+      if (m >= 1 && m <= 12 && d >= 1 && d <= 31) { date = yearFor(m) + '-' + z(m) + '-' + z(d); section = ''; }
+      continue;
+    }
+    const sm = /^[〈<＜(（【\[]?([^〉>＞)）】\]]{2,8})[〉>＞)）】\]]$/.exec(L);
+    if (sm && /^[〈<＜(（【\[]/.test(L)) section = sm[1];
+  }
+  return out;
+}
 function extractFromDoc(d, pageSet) {
   const T = d.text || '';
   const fm = /R(\d)(\d{2})(\d{2})/.exec(d.name || '');
@@ -1191,6 +1231,17 @@ function extractFromDoc(d, pageSet) {
         if (seen.has(key)) continue;
         seen.add(key);
         out.push({date: c.date, time: c.time, title: c.title, page: pg.n, off: OFF_RE.test(c.title) || ROUTINE_RE.test(c.title), low: c.low});
+      }
+      continue;
+    }
+    // 時刻つきの日程表（「【12月25日（金）】」の下に「8:40～9:30 授業」と並ぶもの）
+    const ts = timeSchedule(pg.text, yearFor);
+    if (ts.length >= 3) {
+      for (const c of ts) {
+        const key = c.date + '|' + c.time + '|' + c.title;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({date: c.date, time: c.time, end: c.end, title: c.title, page: pg.n, off: false, low: false});
       }
       continue;
     }
@@ -1260,7 +1311,7 @@ async function runExtract() {
   if (!cands.length) { $('xList').innerHTML = '<p class="hint">行事計画表の日付が見つかりませんでした。' + (txtN ? `（表以外の文章から${txtN}件の候補があります。「表以外の文章からも拾う」で表示できます）` : '') + (hidden ? `（会議・起案などの日時${hidden}件は表示していません）` : '') + '</p>'; return; }
   $('xList').innerHTML = `<p class="hint">${cands.length}件見つかりました。${hidden && !$('xAll').checked ? `（会議・起案などの日時${hidden}件は除きました）` : ''}不要なものはチェックを外し、日付・予定名は直せます。</p>` +
     cands.map((c, i) => `<div class="item" data-i="${i}"><label style="display:flex;gap:8px;align-items:center;margin:0"><input type="checkbox" ${c.off ? '' : 'checked'} style="width:24px;height:24px"> <span class="meta">${escapeHtml(c.page ? c.page + 'ページ' : '本文')}${c.off ? '（会議・毎日の連絡・祝日などのため、チェックなし）' : ''}${c.low ? '（日付が不確かです。日付を確認してください）' : ''}</span></label>` +
-      `<div class="row"><input type="date" class="xd" value="${escapeHtml(c.date)}"><input type="time" class="xt" value="${escapeHtml(c.time)}"></div>` +
+      `<div class="row"><input type="date" class="xd" value="${escapeHtml(c.date)}"><input type="time" class="xt" value="${escapeHtml(c.time)}"><input type="time" class="xe" value="${escapeHtml(c.end || '')}"></div>` +
       `<input class="xn" value="${escapeHtml(c.title)}" style="margin-top:6px"></div>`).join('') +
     '<div class="row" style="margin-top:10px"><button class="primary" data-x="reg">チェックした予定を登録</button></div><div id="xStatus" class="status"></div>';
 }
@@ -1272,10 +1323,10 @@ async function xListClick(e) {
   for (const row of $('xList').querySelectorAll('.item')) {
     if (!row.querySelector('input[type=checkbox]').checked) continue;
     const c = cands[Number(row.dataset.i)];
-    const date = row.querySelector('.xd').value, time = row.querySelector('.xt').value, title = row.querySelector('.xn').value.trim();
+    const date = row.querySelector('.xd').value, time = row.querySelector('.xt').value, end = row.querySelector('.xe').value, title = row.querySelector('.xn').value.trim();
     if (!date || !title) continue;
     if (existing.some(x => x.date === date && x.title === title)) { skip++; continue; }
-    await put('events', {id: crypto.randomUUID(), date, time, title, note: `${c.doc} ${c.page ? c.page + 'ページ' : ''}`.trim()});
+    await put('events', {id: crypto.randomUUID(), date, time, end: time ? end : '', title, note: `${c.doc} ${c.page ? c.page + 'ページ' : ''}`.trim()});
     n++;
   }
   $('xStatus').textContent = `${n}件登録しました` + (skip ? `（同じ予定${skip}件は重複のため省略）` : '');
@@ -1292,7 +1343,7 @@ function buildIcs(list) {
     const ymd = x.date.replaceAll('-', '');
     L.push('BEGIN:VEVENT', `UID:${x.id}@school-search.local`, 'DTSTAMP:' + stampNow);
     if (x.time) {
-      const st = new Date(x.date + 'T' + x.time + ':00'), en = new Date(st.getTime() + 3600000);
+      const st = new Date(x.date + 'T' + x.time + ':00'), en = x.end ? new Date(x.date + 'T' + x.end + ':00') : new Date(st.getTime() + 3600000);
       const f = d => d.getFullYear() + z(d.getMonth() + 1) + z(d.getDate()) + 'T' + z(d.getHours()) + z(d.getMinutes()) + '00';
       L.push('DTSTART:' + f(st), 'DTEND:' + f(en));
     } else {
@@ -1327,7 +1378,7 @@ function calendarFile(x) {
   const z = n => String(n).padStart(2, '0');
   const stamp = x.date.replaceAll('-', '') + 'T' + (x.time || '09:00').replace(':', '') + '00';
   const start = new Date(x.date + 'T' + (x.time || '09:00') + ':00');
-  const end = new Date(start.getTime() + 3600000);
+  const end = x.end && x.time ? new Date(x.date + 'T' + x.end + ':00') : new Date(start.getTime() + 3600000);
   const fmt = d => d.getFullYear() + z(d.getMonth() + 1) + z(d.getDate()) + 'T' + z(d.getHours()) + z(d.getMinutes()) + '00';
   const esc = s => String(s || '').replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/,/g, '\\,').replace(/;/g, '\\;');
   download('予定-' + x.date + '.ics',
