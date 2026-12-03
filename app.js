@@ -1,5 +1,5 @@
 'use strict';
-// 校内資料検索 v0.8.10（蛍光ペン風の半透明オレンジ／OCRの位置を1文字ずつに／画面下の版表示を自動更新／予定拾いの改善）
+// 校内資料検索 v0.8.11（蛍光ペン風の半透明オレンジ／OCRの位置を1文字ずつに／画面下の版表示を自動更新／予定拾いの改善）
 // 既存のIndexedDB（school-search-local-v1 / docs・events）は名前も構造も変えない。
 // 追加項目：原本PDF（blob）と位置情報（layout）を新しく取り込んだ資料にだけ保存する。
 // 通信：資料の内容は送信しない。PDF解析・OCRのプログラムだけをCDNから読み込む。
@@ -24,10 +24,10 @@ const diagBox = (() => {
   return el;
 })();
 function diag(msg) { diagBox.textContent += msg + '\n'; }
-diag('app.js v0.8.10');
+diag('app.js v0.8.11');
 // 画面下の版表示を、このファイルの版に合わせる（index.htmlを触らずに、更新の確認ができるように）
 (function () {
-  const V = 'v0.8.10（行事の日時だけ拾う）';
+  const V = 'v0.8.11（行事計画表から拾う）';
   const go = () => {
     for (const el of document.querySelectorAll('footer, footer *, p, div, small, span')) {
       if (el.children.length === 0 && /端末内保存版\s*v\d/.test(el.textContent)) {
@@ -242,6 +242,43 @@ async function readTextLayer(page) {
 }
 
 // ---- PDF：OCR（画像だけのページ用） -----------------------------------
+// 表の横線の位置を調べる（行事計画表の「日ごとの枠」を見つけるため）。白黒化したあとの画面を使う。
+function findHLines(data, w, h, scale) {
+  const minRun = Math.max(20, 25 * scale), gapOk = 2;
+  const groups = [];
+  let active = [];
+  for (let y = 0; y < h; y++) {
+    const runs = [];
+    let st = -1, last = -1;
+    const base = y * w * 4;
+    for (let x = 0; x < w; x++) {
+      if (data[base + x * 4] < 128) { if (st < 0) st = x; last = x; }
+      else if (st >= 0 && x - last > gapOk) { if (last - st + 1 >= minRun) runs.push([st, last]); st = -1; }
+    }
+    if (st >= 0 && last - st + 1 >= minRun) runs.push([st, last]);
+    const next = [];
+    for (const r of runs) {
+      let g = active.find(a => Math.min(a.x1, r[1]) - Math.max(a.x0, r[0]) >= 0.7 * Math.min(a.x1 - a.x0, r[1] - r[0]));
+      if (g) { g.y1 = y; g.x0 = Math.min(g.x0, r[0]); g.x1 = Math.max(g.x1, r[1]); active.splice(active.indexOf(g), 1); }
+      else { g = {x0: r[0], x1: r[1], y0: y, y1: y}; groups.push(g); }
+      next.push(g);
+    }
+    active = next;
+  }
+  const out = [], thick = 2.5 * scale;
+  for (const g of groups) {
+    const x0 = r1(g.x0 / scale), x1 = r1(g.x1 / scale);
+    if (g.y1 - g.y0 <= thick) out.push([r1((g.y0 + g.y1) / 2 / scale), x0, x1]);
+    else out.push([r1(g.y0 / scale), x0, x1], [r1(g.y1 / scale), x0, x1]);   // 塗りつぶし（土日の灰色など）は上下の縁を線とみなす
+  }
+  return out.sort((a, b) => a[0] - b[0]);
+}
+function linesOf(canvas, scale) {
+  try {
+    const img = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
+    return findHLines(img.data, canvas.width, canvas.height, scale);
+  } catch (_) { return []; }
+}
 async function renderPageForOcr(page) {
   const base = page.getViewport({scale: 1});
   let scale = OCR_SCALE;
@@ -396,7 +433,7 @@ async function extractPdf(buffer, progress = () => {}) {
             const {data} = await worker.recognize(canvas, {}, {text: true, blocks: true});
             const pieces = ocrPieces(data, scale);
             const chars = countChars(pieceText(pieces));
-            if (chars > 0) pages[n - 1] = {pieces, chars, method: 'ocr'};
+            if (chars > 0) pages[n - 1] = {pieces, chars, method: 'ocr', hl: linesOf(canvas, scale)};
             else ocrFailed.push(n);
           } catch (_) {
             ocrFailed.push(n);
@@ -419,7 +456,7 @@ async function extractPdf(buffer, progress = () => {}) {
     if (ocrFailed.length) note += `・OCR失敗${ocrFailed.length}ページ（${ocrFailed.slice(0, 10).join(', ')}）`;
     return {
       text: pages.map((p, i) => '【' + (i + 1) + 'ページ】\n' + pieceText(p.pieces)).join('\n\n'),
-      layout: pages.map((p, i) => ({n: i + 1, p: p.pieces})),
+      layout: pages.map((p, i) => p.hl && p.hl.length ? {n: i + 1, p: p.pieces, hl: p.hl} : {n: i + 1, p: p.pieces}),
       note,
       method: ocrPages ? 'ocr' : 'text'
     };
@@ -888,9 +925,10 @@ function setupExtractPanel() {
   const div = document.createElement('div');
   div.className = 'panel';
   div.innerHTML = '<h2>資料から予定を拾う</h2>' +
-    '<p class="hint">資料の本文から日付を探し、行事の日付を探し、同じ行（なければ直前の行）の文字を予定名にします。会議・起案の日時は、初期設定では除きます。確認・修正してから登録できます。</p>' +
+    '<p class="hint">資料の本文から日付を探し、行事の日付を探し、同じ行（なければ直前の行）の文字を予定名にします。会議・起案の日時、毎日の連絡（来校・閉舎）、祝日は、初期設定では除きます。行事計画表（カレンダー形式）のページは、文字と線の位置から日付を決めます。確認・修正してから登録できます。</p>' +
     '<select id="xDoc"></select>' +
-    '<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="xAll" style="width:22px;height:22px"> 会議・起案などの日時も表示する</label>' +
+    '<input id="xPages" inputmode="numeric" placeholder="対象ページ（例：2 または 1-3,5）空欄＝全ページ" style="margin-top:9px">' +
+    '<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="xAll" style="width:22px;height:22px"> 会議・毎日の連絡・祝日なども表示する</label>' +
     '<div class="row" style="margin-top:9px"><button class="primary" id="xRun">予定を拾う</button></div>' +
     '<div id="xList"></div>';
   ev.insertBefore(div, ev.firstChild);
@@ -910,8 +948,215 @@ async function fillXDocs() {
   const docs = (await getAll('docs')).sort((a, b) => b.added - a.added);
   $('xDoc').innerHTML = docs.map(d => `<option value="${escapeHtml(d.id)}">${escapeHtml(d.name)}</option>`).join('') || '<option value="">資料がありません</option>';
 }
+// ---- 行事計画表（カレンダー形式）から拾う：OCR文字の位置を使う --------------------
+const WDAYS = '日月火水木金土';
+function daysIn(y, m) { return new Date(y, m, 0).getDate(); }
+function gridExtract(pieces, yearOf, hl) {
+  const P = (pieces || []).filter(p => p.length >= 5 && p[3] > 0 && p[4] > 0 && String(p[0]).trim());
+  if (P.length < 30) return [];
+  const hs = P.map(p => p[4]).sort((a, b) => a - b);
+  const medH = hs[hs.length >> 1];
+  // 1) 文字を行にまとめ、間が空いたところで区切って「かたまり」にする
+  const it = P.map(p => ({t: nfkc(String(p[0])).trim(), x0: p[1], x1: p[1] + p[3], cy: p[2] + p[4] / 2}));
+  it.sort((a, b) => a.cy - b.cy);
+  const lines = [];
+  for (const e of it) {
+    const L = lines[lines.length - 1];
+    if (L && Math.abs(e.cy - L.cy) <= medH * 0.55) { L.items.push(e); L.cy = (L.cy * (L.items.length - 1) + e.cy) / L.items.length; }
+    else lines.push({cy: e.cy, items: [e]});
+  }
+  const segs = [];
+  for (const L of lines) {
+    L.items.sort((a, b) => a.x0 - b.x0);
+    let cur = null;
+    for (const e of L.items) {
+      if (cur && e.x0 - cur.x1 <= medH * 1.0) { cur.t += e.t; cur.x1 = Math.max(cur.x1, e.x1); }
+      else { cur = {t: e.t, x0: e.x0, x1: e.x1, cy: L.cy}; segs.push(cur); }
+    }
+  }
+  const clean = t => t.replace(/[|｜Il丨.,、。\s]/g, '');
+  // 2) 月の見出し
+  let heads = [];
+  const hc = segs.filter(s => /^\d{1,2}月$/.test(clean(s.t)));
+  const bands = [];
+  for (const h of hc.sort((a, b) => a.cy - b.cy)) {
+    const B = bands[bands.length - 1];
+    if (B && Math.abs(h.cy - B[0].cy) < medH * 1.5) B.push(h); else bands.push([h]);
+  }
+  for (const B of bands) {
+    B.sort((a, b) => a.x0 - b.x0);
+    const ms = B.map(h => parseInt(clean(h.t), 10));
+    if (B.length < 2) continue;
+    // 「11月」を「1月」と読み間違えるなど、1つ2つの誤りは、月が順に並ぶことを使って直す
+    let bestStart = 0, bestHit = 0;
+    for (let i = 0; i < ms.length; i++) {
+      const st = (((ms[i] - 1 - i) % 12) + 12) % 12 + 1;
+      const hit = ms.filter((m, j) => m === ((st - 1 + j) % 12) + 1).length;
+      if (hit > bestHit) { bestHit = hit; bestStart = st; }
+    }
+    if (bestHit >= Math.max(2, B.length - 1)) { heads = B.map((h, i) => ({m: ((bestStart - 1 + i) % 12) + 1, cx: (h.x0 + h.x1) / 2, cy: h.cy})); break; }
+  }
+  let titleMonth = 0, titleY = 0;
+  if (!heads.length) {
+    const ts = segs.filter(s => /\d{1,2}月/.test(s.t) && s.t.length >= 4).sort((a, b) => a.cy - b.cy)[0];
+    if (ts) titleMonth = parseInt(/(\d{1,2})月/.exec(ts.t)[1], 10);
+  }
+  for (const s of segs) {
+    const m = /(20\d{2})年?度|令和(\d{1,2})年/.exec(s.t);
+    if (m) { titleY = m[1] ? Number(m[1]) : 2018 + Number(m[2]); break; }
+    const m2 = /\((20\d{2})\)/.exec(s.t);
+    if (m2) { titleY = Number(m2[1]); break; }
+  }
+  const headSet = new Set(hc);
+  // 3) 日付の欄（左端の「日・曜日」）
+  const anchors = segs.filter(s => !headSet.has(s) && s.t.length <= 6 && /^(\d{1,2})?[日月火水木金土]?$/.test(clean(s.t)) && clean(s.t) !== '');
+  anchors.sort((a, b) => a.x0 - b.x0);
+  const clusters = [];
+  for (const a of anchors) {
+    const C = clusters[clusters.length - 1];
+    if (C && a.x0 - C.items[C.items.length - 1].x0 <= medH * 8) C.items.push(a); else clusters.push({items: [a]});
+  }
+  const cols = clusters.filter(c => c.items.length >= 6);
+  cols.forEach(c => { c.minX = Math.min(...c.items.map(a => a.x0)); c.maxX = Math.max(...c.items.map(a => a.x1)); });
+  // 月の見出しが読めなかったときは、「何日が何曜日か」から月を当てる
+  if (!heads.length && !titleMonth) {
+    let bestM = 0, bestS = 0, tie = false;
+    for (let m = 1; m <= 12; m++) {
+      const y = yearOf(m, titleY);
+      let sc = 0;
+      for (const c of cols) for (const a of c.items) {
+        const cl = clean(a.t), dm = /^(\d{1,2})([日月火水木金土])$/.exec(cl);
+        if (dm && Number(dm[1]) <= daysIn(y, m) && new Date(y, m - 1, Number(dm[1])).getDay() === WDAYS.indexOf(dm[2])) sc++;
+      }
+      if (sc > bestS) { bestS = sc; bestM = m; tie = false; } else if (sc === bestS && sc > 0) tie = true;
+    }
+    if (bestS >= 4 && !tie) titleMonth = bestM;
+  }
+  const out = [];
+  // ---- 横線が取れているときは、線で区切られた「枠」を1日ぶんとして読む（いちばん確実） ----
+  const byLines = () => {
+    const HL = (hl || []).filter(l => l[2] - l[1] >= 6 * medH);
+    if (HL.length < 8) return [];
+    let C = [];   // 列：{cx, x0, x1, m}
+    if (heads.length) {
+      const sp = heads.length > 1 ? (heads[heads.length - 1].cx - heads[0].cx) / (heads.length - 1) : 200;
+      C = heads.map(h => ({cx: h.cx, x0: h.cx - sp / 2, x1: h.cx + sp / 2, m: h.m, headCy: h.cy}));
+    } else {
+      if (!titleMonth) return [];
+      const xs = HL.map(l => l[1]).sort((a, b) => a - b);
+      const groups = [];
+      for (const x of xs) { const G = groups[groups.length - 1]; if (G && x - G[G.length - 1] <= 100) G.push(x); else groups.push([x]); }
+      const mins = groups.filter(g => g.length >= 4).map(g => g[0]);
+      if (!mins.length) return [];
+      const maxX1 = Math.max(...HL.map(l => l[2]));
+      mins.forEach((mn, i) => {
+        const nx = i + 1 < mins.length ? mins[i + 1] : maxX1 + 1;
+        C.push({cx: mn + 0.6 * (nx - mn), x0: mn, x1: nx - 1, m: titleMonth, headCy: -1});
+      });
+    }
+    const res = [];
+    let offset = 0;
+    for (const c of C) {
+      const ys = HL.filter(l => l[1] <= c.cx && l[2] >= c.cx).map(l => l[0]).sort((a, b) => a - b);
+      const mg = [];
+      for (const y of ys) { const L = mg[mg.length - 1]; if (L && y - L.y < 3) { L.y = (L.y * L.n + y) / (L.n + 1); L.n++; } else mg.push({y, n: 1}); }
+      let cells = [];
+      for (let i = 0; i + 1 < mg.length; i++) if (mg[i + 1].y - mg[i].y >= medH * 0.8 && mg[i].y > c.headCy + medH * 0.3) cells.push({y0: mg[i].y, y1: mg[i + 1].y});
+      if (cells.length < 5) continue;
+      const year = yearOf(c.m, titleY), N = daysIn(year, c.m);
+      let low = false;
+      const start = heads.length ? 0 : offset;
+      if (start + cells.length < N) {
+        const hh = cells.map(q => q.y1 - q.y0).sort((a, b) => a - b), med = hh[hh.length >> 1];
+        const uniform = hh.every(v => Math.abs(v - med) <= med * 0.15);
+        if (uniform && heads.length) { while (cells.length < N) { const l = cells[cells.length - 1]; cells.push({y0: l.y1, y1: l.y1 + med}); } }
+        else if (heads.length) low = true;
+      }
+      if (start + cells.length > N) cells = cells.slice(0, N - start);
+      if (!cells.length) continue;
+      const lastY = cells[cells.length - 1].y1;
+      // この列の文字だけで、改めて行ごとのかたまりを作る（隣の列の文字と混ざらないように）
+      const csegs = [];
+      for (const L of lines) {
+        let cur = null;
+        for (const e of L.items) {
+          if (e.x0 < c.x0 || e.x0 >= c.x1) continue;
+          if (cur && e.x0 - cur.x1 <= medH) { cur.t += e.t; cur.x1 = Math.max(cur.x1, e.x1); }
+          else { cur = {t: e.t, x0: e.x0, x1: e.x1, cy: L.cy}; csegs.push(cur); }
+        }
+      }
+      for (const sg of csegs) {
+        if (sg.x0 < c.x0 + 6 * medH) for (let k = 0; k < 2; k++) sg.t = sg.t.replace(/^[\d|｜丨Il]{0,3}[日月火水木金土央以]?[|｜丨]?/, '');
+        if (!sg.t || sg.cy < cells[0].y0 || sg.cy > lastY) continue;
+        const k = cells.findIndex(q => sg.cy >= q.y0 && sg.cy < q.y1);
+        if (k < 0) continue;
+        const day = start + k + 1;
+        let title = sg.t, time = '';
+        const tm = /(\d{1,2})[:：](\d{2})/.exec(title);
+        if (tm) time = String(tm[1]).padStart(2, '0') + ':' + tm[2];
+        title = title.replace(/\d{1,2}[:：]\d{2}([～〜~\-]\d{1,2}[:：]\d{2})?/g, '').replace(/^[\s・●○◎■□▲△※\[\]【】()（）:：.]+/, '').replace(/[\s・:：、,，]+$/, '').trim();
+        if ((title.match(/[一-龥ぁ-んァ-ヶA-Za-z]/g) || []).length < 2) continue;
+        res.push({date: year + '-' + String(c.m).padStart(2, '0') + '-' + String(day).padStart(2, '0'), time, title: title.slice(0, 40), low});
+      }
+      offset += cells.length;
+    }
+    // 横に並んだ列の日数の合計が、その月の日数に合わないときは、日付が不確かとして印を付ける
+    if (!heads.length && C.length && offset !== daysIn(yearOf(titleMonth, titleY), titleMonth)) res.forEach(r => { r.low = true; });
+    return res;
+  };
+  const viaLines = byLines();
+  if (viaLines.length >= 3) return viaLines;
+  if (!cols.length) return [];
+  cols.forEach((c, ci) => {
+    const end = ci + 1 < cols.length ? cols[ci + 1].minX - medH : Infinity;
+    let month = titleMonth;
+    if (heads.length) {
+      month = heads.length === cols.length ? heads[ci].m
+        : heads.reduce((b, h) => Math.abs(h.cx - c.minX) < Math.abs(b.cx - c.minX) ? h : b).m;
+    }
+    if (!month) return;
+    const year = yearOf(month, titleY);
+    const N = daysIn(year, month);
+    const A = c.items.slice().sort((a, b) => a.cy - b.cy);
+    // 日付を決める：数字と曜日（月と年から分かる）の両方を使い、読み間違いを補う
+    const rows = [];
+    let prev = 0;
+    for (const a of A) {
+      const cl = clean(a.t);
+      const dm = /^(\d{1,2})/.exec(cl), wm = /([日月火水木金土])$/.exec(cl);
+      const v = dm ? parseInt(dm[1], 10) : 0, wd = wm ? WDAYS.indexOf(wm[1]) : -1;
+      const okWd = d => wd < 0 || new Date(year, month - 1, d).getDay() === wd;
+      let d = 0, low = false;
+      if (v >= 1 && v <= 31 && v > prev && v <= prev + 4 && okWd(v)) d = v;
+      else if (wd >= 0) { for (let k = prev + 1; k <= prev + 3; k++) if (okWd(k)) { d = k; break; } low = d > prev + 1; }
+      else if (v > prev && v <= prev + 4) { d = v; low = true; }
+      if (!d) { d = prev + 1; low = true; }
+      if (d > N) continue;
+      rows.push({d, cy: a.cy, low});
+      prev = d;
+    }
+    if (rows.length < 5) return;
+    const top = rows[0].cy - medH * 3, bot = rows[rows.length - 1].cy + medH * 3;
+    const anchorSet = new Set(c.items);
+    for (const s of segs) {
+      if (anchorSet.has(s) || headSet.has(s)) continue;
+      if (s.x0 < c.minX + medH || s.x0 >= end || s.cy < top || s.cy > bot) continue;
+      let best = rows[0];
+      for (const r of rows) if (Math.abs(r.cy - s.cy) < Math.abs(best.cy - s.cy)) best = r;
+      let title = s.t, time = '';
+      const tm = /(\d{1,2})[:：](\d{2})/.exec(title);
+      if (tm) time = String(tm[1]).padStart(2, '0') + ':' + tm[2];
+      title = title.replace(/\d{1,2}[:：]\d{2}([～〜~\-]\d{1,2}[:：]\d{2})?/g, '').replace(/^[\s・●○◎■□▲△※\[\]【】()（）:：.]+/, '').replace(/[\s・:：、,，]+$/, '').trim();
+      if ((title.match(/[一-龥ぁ-んァ-ヶA-Za-z]/g) || []).length < 2) continue;
+      out.push({date: year + '-' + String(month).padStart(2, '0') + '-' + String(best.d).padStart(2, '0'), time, title: title.slice(0, 40), low: best.low});
+    }
+  });
+  return out;
+}
+const OFF_RE = /会議|委員会|打合せ|打ち合わせ|協議|連絡会|検討会|運営会|起案|作成日|発行日|施行日|決裁|受付日|文書番号/;
+const ROUTINE_RE = /来校|閉舎|寄宿舎部会|^(敬老の日|国民の祝日|海の日|スポーツの日|勤労感謝の日|文化の日|成人の日|春分の日|秋分の日|山の日|体育の日|みどりの日|憲法記念日|こどもの日|昭和の日|建国記念の日|天皇誕生日|休日)$/;
 function normLine(l) { return nfkc(l).replace(/\s+/g, ''); }
-function extractFromDoc(d) {
+function extractFromDoc(d, pageSet) {
   const T = d.text || '';
   const fm = /R(\d)(\d{2})(\d{2})/.exec(d.name || '');
   let ref = new Date();
@@ -923,7 +1168,21 @@ function extractFromDoc(d) {
     if (m - (ref.getMonth() + 1) < -3) y++;
     return y;
   };
+  const yearOf = (m, ty) => ty ? (m >= 4 ? ty : ty + 1) : yearFor(m);
   for (const pg of splitPages(T)) {
+    if (pageSet && !pageSet.has(pg.n)) continue;
+    // 行事計画表（カレンダー形式）なら、文字の位置から読む
+    const lp = (d.layout || []).find(q => q.n === pg.n);
+    const g = lp ? gridExtract(lp.p, yearOf, lp.hl) : [];
+    if (g.length >= 3) {
+      for (const c of g) {
+        const key = c.date + '|' + c.title;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({date: c.date, time: c.time, title: c.title, page: pg.n, off: OFF_RE.test(c.title) || ROUTINE_RE.test(c.title), low: c.low});
+      }
+      continue;
+    }
     const lines = pg.text.split('\n').map(normLine);
     lines.forEach((L, li) => {
       if (!L) return;
@@ -977,12 +1236,17 @@ function extractFromDoc(d) {
 async function runExtract() {
   const d = await getOne('docs', $('xDoc').value);
   if (!d) { $('xList').innerHTML = '<p class="hint">資料を選んでください。</p>'; return; }
-  const all = extractFromDoc(d).map(c => ({...c, doc: d.name}));
+  const ps = new Set();
+  for (const part of nfkc($('xPages').value).split(/[,、\s]+/).filter(Boolean)) {
+    const m = /^(\d+)(?:[-~〜](\d+))?$/.exec(part);
+    if (m) for (let n = Number(m[1]); n <= Number(m[2] || m[1]) && n < 5000; n++) ps.add(n);
+  }
+  const all = extractFromDoc(d, ps.size ? ps : null).map(c => ({...c, doc: d.name}));
   const hidden = all.filter(c => c.off).length;
   cands = $('xAll').checked ? all : all.filter(c => !c.off);
   if (!cands.length) { $('xList').innerHTML = '<p class="hint">行事の日付が見つかりませんでした。' + (hidden ? `（会議・起案などの日時${hidden}件は表示していません）` : '') + '</p>'; return; }
   $('xList').innerHTML = `<p class="hint">${cands.length}件見つかりました。${hidden && !$('xAll').checked ? `（会議・起案などの日時${hidden}件は除きました）` : ''}不要なものはチェックを外し、日付・予定名は直せます。</p>` +
-    cands.map((c, i) => `<div class="item" data-i="${i}"><label style="display:flex;gap:8px;align-items:center;margin:0"><input type="checkbox" ${c.off ? '' : 'checked'} style="width:24px;height:24px"> <span class="meta">${escapeHtml(c.page ? c.page + 'ページ' : '本文')}${c.off ? '（会議・起案などのため、チェックなし）' : ''}</span></label>` +
+    cands.map((c, i) => `<div class="item" data-i="${i}"><label style="display:flex;gap:8px;align-items:center;margin:0"><input type="checkbox" ${c.off ? '' : 'checked'} style="width:24px;height:24px"> <span class="meta">${escapeHtml(c.page ? c.page + 'ページ' : '本文')}${c.off ? '（会議・毎日の連絡・祝日などのため、チェックなし）' : ''}${c.low ? '（日付が不確かです。日付を確認してください）' : ''}</span></label>` +
       `<div class="row"><input type="date" class="xd" value="${escapeHtml(c.date)}"><input type="time" class="xt" value="${escapeHtml(c.time)}"></div>` +
       `<input class="xn" value="${escapeHtml(c.title)}" style="margin-top:6px"></div>`).join('') +
     '<div class="row" style="margin-top:10px"><button class="primary" data-x="reg">チェックした予定を登録</button></div><div id="xStatus" class="status"></div>';
