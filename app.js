@@ -1,5 +1,5 @@
 'use strict';
-// 校内資料検索 v0.8.15（蛍光ペン風の半透明オレンジ／OCRの位置を1文字ずつに／画面下の版表示を自動更新／予定拾いの改善）
+// 校内資料検索 v0.8.16（蛍光ペン風の半透明オレンジ／OCRの位置を1文字ずつに／画面下の版表示を自動更新／予定拾いの改善）
 // 既存のIndexedDB（school-search-local-v1 / docs・events）は名前も構造も変えない。
 // 追加項目：原本PDF（blob）と位置情報（layout）を新しく取り込んだ資料にだけ保存する。
 // 通信：資料の内容は送信しない。PDF解析・OCRのプログラムだけをCDNから読み込む。
@@ -24,10 +24,10 @@ const diagBox = (() => {
   return el;
 })();
 function diag(msg) { diagBox.textContent += msg + '\n'; }
-diag('app.js v0.8.15');
+diag('app.js v0.8.16');
 // 画面下の版表示を、このファイルの版に合わせる（index.htmlを触らずに、更新の確認ができるように）
 (function () {
-  const V = 'v0.8.15（時刻つき日程表から拾う）';
+  const V = 'v0.8.16（行事計画表だけ拾う）';
   const go = () => {
     for (const el of document.querySelectorAll('footer, footer *, p, div, small, span')) {
       if (el.children.length === 0 && /端末内保存版\s*v\d/.test(el.textContent)) {
@@ -925,10 +925,10 @@ function setupExtractPanel() {
   const div = document.createElement('div');
   div.className = 'panel';
   div.innerHTML = '<h2>資料から予定を拾う</h2>' +
-    '<p class="hint">資料の本文から日付を探し、行事の日付を探し、同じ行（なければ直前の行）の文字を予定名にします。会議・起案の日時、毎日の連絡（来校・閉舎）、祝日は、初期設定では除きます。行事計画表（カレンダー形式）と、時刻つきの日程表（8:40～9:30 などと並ぶもの）を拾います。普通の文章のページは、誤りが多いため、初期設定では拾いません。確認・修正してから登録できます。</p>' +
+    '<p class="hint">資料の本文から日付を探し、行事の日付を探し、同じ行（なければ直前の行）の文字を予定名にします。会議・起案の日時、毎日の連絡（来校・閉舎）、祝日は、初期設定では除きます。学期ごと・月ごとの行事計画表（カレンダー形式）だけを拾います。普通の文章のページは、誤りが多いため、初期設定では拾いません。確認・修正してから登録できます。</p>' +
     '<select id="xDoc"></select>' +
     '<input id="xPages" inputmode="numeric" placeholder="対象ページ（例：2 または 1-3,5）空欄＝全ページ" style="margin-top:9px">' +
-    '<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="xTxt" style="width:22px;height:22px"> 表以外の文章からも拾う（誤りが多い）</label>' +
+    '<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="xTxt" style="width:22px;height:22px"> 表以外（文章・時刻つき日程表）からも拾う（誤りが多い）</label>' +
     '<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="xAll" style="width:22px;height:22px"> 会議・毎日の連絡・祝日なども表示する</label>' +
     '<div class="row" style="margin-top:9px"><button class="primary" id="xRun">予定を拾う</button></div>' +
     '<div id="xList"></div>';
@@ -1092,7 +1092,8 @@ function gridExtract(pieces, yearOf, hl) {
       for (const sg of csegs) {
         const pv = merged[merged.length - 1];
         const open = pv && (pv.t.match(/[(（〈]/g) || []).length > (pv.t.match(/[)）〉]/g) || []).length;
-        if (pv && sg.cy - pv.cy > 0 && sg.cy - pv.cy <= medH * 1.9 && Math.abs(sg.x0 - pv.x0) <= medH * 2 && (pv.x1 >= c.x1 - medH * 3 || open)) {
+        const conn = pv && (/[のをにでとはがもやへ・、,（(〈\-ー～〜]$/.test(pv.t) || /^[)）〉]/.test(sg.t));
+        if (pv && sg.cy - pv.cy > 0 && sg.cy - pv.cy <= medH * 2.2 && Math.abs(sg.x0 - pv.x0) <= medH * 2.5 && (pv.x1 >= c.x1 - medH * 3 || open || conn)) {
           pv.t += sg.t; pv.x1 = Math.max(pv.x1, sg.x1); pv.cy2 = sg.cy;
         } else merged.push({...sg});
       }
@@ -1241,7 +1242,7 @@ function extractFromDoc(d, pageSet) {
         const key = c.date + '|' + c.time + '|' + c.title;
         if (seen.has(key)) continue;
         seen.add(key);
-        out.push({date: c.date, time: c.time, end: c.end, title: c.title, page: pg.n, off: false, low: false});
+        out.push({date: c.date, time: c.time, end: c.end, title: c.title, page: pg.n, off: false, low: false, txt: true});
       }
       continue;
     }
@@ -1308,7 +1309,7 @@ async function runExtract() {
   const base = $('xTxt').checked ? all : all.filter(c => !c.txt);
   const hidden = base.filter(c => c.off).length;
   cands = $('xAll').checked ? base : base.filter(c => !c.off);
-  if (!cands.length) { $('xList').innerHTML = '<p class="hint">行事計画表の日付が見つかりませんでした。' + (txtN ? `（表以外の文章から${txtN}件の候補があります。「表以外の文章からも拾う」で表示できます）` : '') + (hidden ? `（会議・起案などの日時${hidden}件は表示していません）` : '') + '</p>'; return; }
+  if (!cands.length) { $('xList').innerHTML = '<p class="hint">行事計画表（学期ごと・月ごと）の日付が見つかりませんでした。対象ページを指定してください。' + (txtN ? `（表以外の文章から${txtN}件の候補があります。「表以外の文章からも拾う」で表示できます）` : '') + (hidden ? `（会議・起案などの日時${hidden}件は表示していません）` : '') + '</p>'; return; }
   $('xList').innerHTML = `<p class="hint">${cands.length}件見つかりました。${hidden && !$('xAll').checked ? `（会議・起案などの日時${hidden}件は除きました）` : ''}不要なものはチェックを外し、日付・予定名は直せます。</p>` +
     cands.map((c, i) => `<div class="item" data-i="${i}"><label style="display:flex;gap:8px;align-items:center;margin:0"><input type="checkbox" ${c.off ? '' : 'checked'} style="width:24px;height:24px"> <span class="meta">${escapeHtml(c.page ? c.page + 'ページ' : '本文')}${c.off ? '（会議・毎日の連絡・祝日などのため、チェックなし）' : ''}${c.low ? '（日付が不確かです。日付を確認してください）' : ''}</span></label>` +
       `<div class="row"><input type="date" class="xd" value="${escapeHtml(c.date)}"><input type="time" class="xt" value="${escapeHtml(c.time)}"><input type="time" class="xe" value="${escapeHtml(c.end || '')}"></div>` +

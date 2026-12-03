@@ -1,7 +1,7 @@
-const CACHE = 'school-search-v0815';
+const CACHE = 'school-search-v0816';
 const CDN_CACHE = 'school-search-cdn-v1';
 const CDN_HOSTS = ['cdnjs.cloudflare.com', 'cdn.jsdelivr.net'];
-const ASSETS = ['./', './index.html', './app.js?v=0815', './manifest.webmanifest', './icon.svg'];
+const ASSETS = ['./', './index.html', './app.js?v=0816', './manifest.webmanifest', './icon.svg'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)));
