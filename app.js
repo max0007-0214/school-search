@@ -1,5 +1,5 @@
 'use strict';
-// 校内資料検索 v0.8.12（蛍光ペン風の半透明オレンジ／OCRの位置を1文字ずつに／画面下の版表示を自動更新／予定拾いの改善）
+// 校内資料検索 v0.8.13（蛍光ペン風の半透明オレンジ／OCRの位置を1文字ずつに／画面下の版表示を自動更新／予定拾いの改善）
 // 既存のIndexedDB（school-search-local-v1 / docs・events）は名前も構造も変えない。
 // 追加項目：原本PDF（blob）と位置情報（layout）を新しく取り込んだ資料にだけ保存する。
 // 通信：資料の内容は送信しない。PDF解析・OCRのプログラムだけをCDNから読み込む。
@@ -24,10 +24,10 @@ const diagBox = (() => {
   return el;
 })();
 function diag(msg) { diagBox.textContent += msg + '\n'; }
-diag('app.js v0.8.12');
+diag('app.js v0.8.13');
 // 画面下の版表示を、このファイルの版に合わせる（index.htmlを触らずに、更新の確認ができるように）
 (function () {
-  const V = 'v0.8.12（予定は表だけ拾う）';
+  const V = 'v0.8.13（2行の予定名をまとめる）';
   const go = () => {
     for (const el of document.querySelectorAll('footer, footer *, p, div, small, span')) {
       if (el.children.length === 0 && /端末内保存版\s*v\d/.test(el.textContent)) {
@@ -1086,7 +1086,16 @@ function gridExtract(pieces, yearOf, hl) {
           else { cur = {t: e.t, x0: e.x0, x1: e.x1, cy: L.cy}; csegs.push(cur); }
         }
       }
+      // 2行にまたがる予定名は、1つにまとめる（前の行が枠の右端近くまで届いている、または括弧が閉じていない場合）
+      const merged = [];
       for (const sg of csegs) {
+        const pv = merged[merged.length - 1];
+        const open = pv && (pv.t.match(/[(（〈]/g) || []).length > (pv.t.match(/[)）〉]/g) || []).length;
+        if (pv && sg.cy - pv.cy > 0 && sg.cy - pv.cy <= medH * 1.9 && Math.abs(sg.x0 - pv.x0) <= medH * 2 && (pv.x1 >= c.x1 - medH * 3 || open)) {
+          pv.t += sg.t; pv.x1 = Math.max(pv.x1, sg.x1); pv.cy2 = sg.cy;
+        } else merged.push({...sg});
+      }
+      for (const sg of merged) {
         if (sg.x0 < c.x0 + 6 * medH) for (let k = 0; k < 2; k++) sg.t = sg.t.replace(/^[\d|｜丨Il]{0,3}[日月火水木金土央以]?[|｜丨]?/, '');
         if (!sg.t || sg.cy < cells[0].y0 || sg.cy > lastY) continue;
         const k = cells.findIndex(q => sg.cy >= q.y0 && sg.cy < q.y1);
@@ -1100,6 +1109,7 @@ function gridExtract(pieces, yearOf, hl) {
         res.push({date: year + '-' + String(c.m).padStart(2, '0') + '-' + String(day).padStart(2, '0'), time, title: title.slice(0, 40), low});
       }
       offset += cells.length;
+      try { diag(`行事表 ${c.m}月：枠${cells.length}個／月は${N}日`); } catch (_) {}
     }
     // 横に並んだ列の日数の合計が、その月の日数に合わないときは、日付が不確かとして印を付ける
     if (!heads.length && C.length && offset !== daysIn(yearOf(titleMonth, titleY), titleMonth)) res.forEach(r => { r.low = true; });
