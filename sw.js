@@ -1,7 +1,7 @@
-const CACHE = 'school-search-v073';
+const CACHE = 'school-search-v087';
 const CDN_CACHE = 'school-search-cdn-v1';
 const CDN_HOSTS = ['cdnjs.cloudflare.com', 'cdn.jsdelivr.net'];
-const ASSETS = ['./', './index.html', './app.js?v=073', './manifest.webmanifest', './icon.svg'];
+const ASSETS = ['./', './index.html', './app.js?v=087', './manifest.webmanifest', './icon.svg'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)));
@@ -38,7 +38,7 @@ self.addEventListener('fetch', e => {
   }
   if (url.origin !== self.location.origin) return;
   e.respondWith(
-    fetch(e.request).then(r => {
+    fetch(e.request, { cache: 'no-cache' }).then(r => {
       if (r.ok) {
         const copy = r.clone();
         caches.open(CACHE).then(c => c.put(e.request, copy));

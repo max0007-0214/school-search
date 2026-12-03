@@ -1,5 +1,5 @@
 'use strict';
-// 校内資料検索 v0.8.6（蛍光ペン風の半透明オレンジ／OCRの位置を1文字ずつに／画面下の版表示を自動更新／マーカーの範囲拡大・他の一致は水色）
+// 校内資料検索 v0.8.7（蛍光ペン風の半透明オレンジ／OCRの位置を1文字ずつに／画面下の版表示を自動更新／マーカーの範囲拡大・他の一致は水色）
 // 既存のIndexedDB（school-search-local-v1 / docs・events）は名前も構造も変えない。
 // 追加項目：原本PDF（blob）と位置情報（layout）を新しく取り込んだ資料にだけ保存する。
 // 通信：資料の内容は送信しない。PDF解析・OCRのプログラムだけをCDNから読み込む。
@@ -24,10 +24,10 @@ const diagBox = (() => {
   return el;
 })();
 function diag(msg) { diagBox.textContent += msg + '\n'; }
-diag('app.js v0.8.6');
+diag('app.js v0.8.7');
 // 画面下の版表示を、このファイルの版に合わせる（index.htmlを触らずに、更新の確認ができるように）
 (function () {
-  const V = 'v0.8.6（蛍光ペン・位置修正）';
+  const V = 'v0.8.7（蛍光ペン・位置修正）';
   const go = () => {
     for (const el of document.querySelectorAll('footer, footer *, p, div, small, span')) {
       if (el.children.length === 0 && /端末内保存版\s*v\d/.test(el.textContent)) {
