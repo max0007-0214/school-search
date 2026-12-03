@@ -1,5 +1,5 @@
 'use strict';
-// 校内資料検索 v0.8.7（蛍光ペン風の半透明オレンジ／OCRの位置を1文字ずつに／画面下の版表示を自動更新／マーカーの範囲拡大・他の一致は水色）
+// 校内資料検索 v0.8.10（蛍光ペン風の半透明オレンジ／OCRの位置を1文字ずつに／画面下の版表示を自動更新／予定拾いの改善）
 // 既存のIndexedDB（school-search-local-v1 / docs・events）は名前も構造も変えない。
 // 追加項目：原本PDF（blob）と位置情報（layout）を新しく取り込んだ資料にだけ保存する。
 // 通信：資料の内容は送信しない。PDF解析・OCRのプログラムだけをCDNから読み込む。
@@ -24,10 +24,10 @@ const diagBox = (() => {
   return el;
 })();
 function diag(msg) { diagBox.textContent += msg + '\n'; }
-diag('app.js v0.8.7');
+diag('app.js v0.8.10');
 // 画面下の版表示を、このファイルの版に合わせる（index.htmlを触らずに、更新の確認ができるように）
 (function () {
-  const V = 'v0.8.7（蛍光ペン・位置修正）';
+  const V = 'v0.8.10（行事の日時だけ拾う）';
   const go = () => {
     for (const el of document.querySelectorAll('footer, footer *, p, div, small, span')) {
       if (el.children.length === 0 && /端末内保存版\s*v\d/.test(el.textContent)) {
@@ -881,6 +881,163 @@ $('eventsList').addEventListener('click', async e => {
     calendarFile(x);
   }
 });
+// ---- 資料から予定を拾う／まとめてカレンダーへ（外部には何も送らない・無料） ----------
+let cands = [];
+function setupExtractPanel() {
+  const ev = $('events');
+  const div = document.createElement('div');
+  div.className = 'panel';
+  div.innerHTML = '<h2>資料から予定を拾う</h2>' +
+    '<p class="hint">資料の本文から日付を探し、行事の日付を探し、同じ行（なければ直前の行）の文字を予定名にします。会議・起案の日時は、初期設定では除きます。確認・修正してから登録できます。</p>' +
+    '<select id="xDoc"></select>' +
+    '<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="xAll" style="width:22px;height:22px"> 会議・起案などの日時も表示する</label>' +
+    '<div class="row" style="margin-top:9px"><button class="primary" id="xRun">予定を拾う</button></div>' +
+    '<div id="xList"></div>';
+  ev.insertBefore(div, ev.firstChild);
+  const div2 = document.createElement('div');
+  div2.className = 'panel';
+  div2.innerHTML = '<h2>予定をまとめてカレンダーへ</h2>' +
+    '<p class="hint">今日以降の予定を、1つのファイル（.ics）にまとめます。時刻なしの予定は前日9:00と当日9:00に、時刻ありの予定は前日と30分前に通知します。ファイルを開くと、iPad標準カレンダーへ一括で追加できます。</p>' +
+    '<button class="primary" id="xIcs">今日以降の予定をまとめて書き出す</button><div id="xIcsStatus" class="status"></div>';
+  ev.appendChild(div2);
+  $('xRun').addEventListener('click', runExtract);
+  $('xIcs').addEventListener('click', exportIcs);
+  $('xList').addEventListener('click', xListClick);
+  $('tabEvents').addEventListener('click', fillXDocs);
+}
+async function fillXDocs() {
+  if (!db) return;
+  const docs = (await getAll('docs')).sort((a, b) => b.added - a.added);
+  $('xDoc').innerHTML = docs.map(d => `<option value="${escapeHtml(d.id)}">${escapeHtml(d.name)}</option>`).join('') || '<option value="">資料がありません</option>';
+}
+function normLine(l) { return nfkc(l).replace(/\s+/g, ''); }
+function extractFromDoc(d) {
+  const T = d.text || '';
+  const fm = /R(\d)(\d{2})(\d{2})/.exec(d.name || '');
+  let ref = new Date();
+  if (fm) ref = new Date(2018 + Number(fm[1]), Number(fm[2]) - 1, Number(fm[3]));
+  const out = [], seen = new Set();
+  const z = n => String(n).padStart(2, '0');
+  const yearFor = m => {
+    let y = ref.getFullYear();
+    if (m - (ref.getMonth() + 1) < -3) y++;
+    return y;
+  };
+  for (const pg of splitPages(T)) {
+    const lines = pg.text.split('\n').map(normLine);
+    lines.forEach((L, li) => {
+      if (!L) return;
+      let rest = L;
+      const found = [];
+      const take = (re, f) => {
+        rest = rest.replace(re, (...a) => {
+          const r = f(a);
+          if (r) found.push(r);
+          return '\u0000';
+        });
+      };
+      take(/(?:令和|R)(\d{1,2})[年.\-/](\d{1,2})[月.\-/](\d{1,2})日?/gi, a => [2018 + Number(a[1]), Number(a[2]), Number(a[3])]);
+      take(/(20\d{2})[年/.\-](\d{1,2})[月/.\-](\d{1,2})日?/g, a => [Number(a[1]), Number(a[2]), Number(a[3])]);
+      take(/(\d{1,2})月(\d{1,2})日/g, a => [yearFor(Number(a[1])), Number(a[1]), Number(a[2])]);
+      take(/(?<![\d/.:])(\d{1,2})\/(\d{1,2})(?![\d/:])/g, a => [yearFor(Number(a[1])), Number(a[1]), Number(a[2])]);
+      if (!found.length) return;
+      let time = '';
+      const tm = /(\d{1,2}):(\d{2})/.exec(rest) || /(\d{1,2})時(\d{2})分?/.exec(rest) || /(\d{1,2})時/.exec(rest);
+      if (tm) time = z(Number(tm[1])) + ':' + z(Number(tm[2] || 0));
+      const clean = t => t.replace(/\u0000/g, '').replace(/[（(][月火水木金土日祝・]+[）)]/g, '').replace(/\d{1,2}[:時]\d{0,2}分?/g, '')
+        .replace(/[～〜~\-ー―]+/g, ' ').replace(/^[\s・●○◎■□▲△※【】\[\]()（）:：\d.]+/, '').replace(/[\s:：、,，]+$/, '').trim();
+      let title = clean(rest);
+      // 「日時：」「日程：」などの見出しだけのときは、その前の行から会議名などを探す
+      const label = /^(会議)?(日時|日程|期日|期間|開催日時?|実施日時?|とき|日)$/;
+      if (title.length < 2 || label.test(title)) {
+        let best = '';
+        for (let k = li - 1; k >= Math.max(0, li - 8); k--) {
+          const c = clean(lines[k].replace(/\u0000/g, ''));
+          if (c.length < 3 || /\u0000/.test(lines[k]) || label.test(c)) continue;
+          if (/会議|委員会|研修|説明会|行事|式|試験|考査|訓練|会|集会|大会|旅行|検診/.test(c)) { best = c; break; }
+          if (!best) best = c;
+        }
+        title = best || ((d.name || '').replace(/\.[^.]+$/, '').replace(/^R\d{5}\s*/, ''));
+      }
+      const off = /会議|委員会|打合せ|打ち合わせ|協議|連絡会|検討会|運営会|起案|作成日|発行日|施行日|決裁|受付日|文書番号/.test(L + title);
+      if (!title) title = '（予定名を入力）';
+      title = title.slice(0, 40);
+      for (const [y, m, dd] of found) {
+        if (m < 1 || m > 12 || dd < 1 || dd > 31) continue;
+        const date = y + '-' + z(m) + '-' + z(dd);
+        const key = date + '|' + title;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({date, time, title, page: pg.n, off});
+      }
+    });
+  }
+  return out;
+}
+async function runExtract() {
+  const d = await getOne('docs', $('xDoc').value);
+  if (!d) { $('xList').innerHTML = '<p class="hint">資料を選んでください。</p>'; return; }
+  const all = extractFromDoc(d).map(c => ({...c, doc: d.name}));
+  const hidden = all.filter(c => c.off).length;
+  cands = $('xAll').checked ? all : all.filter(c => !c.off);
+  if (!cands.length) { $('xList').innerHTML = '<p class="hint">行事の日付が見つかりませんでした。' + (hidden ? `（会議・起案などの日時${hidden}件は表示していません）` : '') + '</p>'; return; }
+  $('xList').innerHTML = `<p class="hint">${cands.length}件見つかりました。${hidden && !$('xAll').checked ? `（会議・起案などの日時${hidden}件は除きました）` : ''}不要なものはチェックを外し、日付・予定名は直せます。</p>` +
+    cands.map((c, i) => `<div class="item" data-i="${i}"><label style="display:flex;gap:8px;align-items:center;margin:0"><input type="checkbox" ${c.off ? '' : 'checked'} style="width:24px;height:24px"> <span class="meta">${escapeHtml(c.page ? c.page + 'ページ' : '本文')}${c.off ? '（会議・起案などのため、チェックなし）' : ''}</span></label>` +
+      `<div class="row"><input type="date" class="xd" value="${escapeHtml(c.date)}"><input type="time" class="xt" value="${escapeHtml(c.time)}"></div>` +
+      `<input class="xn" value="${escapeHtml(c.title)}" style="margin-top:6px"></div>`).join('') +
+    '<div class="row" style="margin-top:10px"><button class="primary" data-x="reg">チェックした予定を登録</button></div><div id="xStatus" class="status"></div>';
+}
+async function xListClick(e) {
+  const b = e.target.closest('button[data-x="reg"]');
+  if (!b) return;
+  const existing = await getAll('events');
+  let n = 0, skip = 0;
+  for (const row of $('xList').querySelectorAll('.item')) {
+    if (!row.querySelector('input[type=checkbox]').checked) continue;
+    const c = cands[Number(row.dataset.i)];
+    const date = row.querySelector('.xd').value, time = row.querySelector('.xt').value, title = row.querySelector('.xn').value.trim();
+    if (!date || !title) continue;
+    if (existing.some(x => x.date === date && x.title === title)) { skip++; continue; }
+    await put('events', {id: crypto.randomUUID(), date, time, title, note: `${c.doc} ${c.page ? c.page + 'ページ' : ''}`.trim()});
+    n++;
+  }
+  $('xStatus').textContent = `${n}件登録しました` + (skip ? `（同じ予定${skip}件は重複のため省略）` : '');
+  renderEvents();
+}
+function buildIcs(list) {
+  const z = n => String(n).padStart(2, '0');
+  const esc = t => String(t || '').replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/,/g, '\\,').replace(/;/g, '\;');
+  const fold = line => { const o = []; let l = line; while (l.length > 70) { o.push(l.slice(0, 70)); l = ' ' + l.slice(70); } o.push(l); return o.join('\r\n'); };
+  const stampNow = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+/, '');
+  const alarm = (trig, desc) => ['BEGIN:VALARM', 'ACTION:DISPLAY', 'DESCRIPTION:' + esc(desc), 'TRIGGER:' + trig, 'END:VALARM'];
+  const L = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//SchoolSearch//JP', 'CALSCALE:GREGORIAN'];
+  for (const x of list) {
+    const ymd = x.date.replaceAll('-', '');
+    L.push('BEGIN:VEVENT', `UID:${x.id}@school-search.local`, 'DTSTAMP:' + stampNow);
+    if (x.time) {
+      const st = new Date(x.date + 'T' + x.time + ':00'), en = new Date(st.getTime() + 3600000);
+      const f = d => d.getFullYear() + z(d.getMonth() + 1) + z(d.getDate()) + 'T' + z(d.getHours()) + z(d.getMinutes()) + '00';
+      L.push('DTSTART:' + f(st), 'DTEND:' + f(en));
+    } else {
+      const nx = new Date(x.date + 'T00:00:00'); nx.setDate(nx.getDate() + 1);
+      L.push('DTSTART;VALUE=DATE:' + ymd, 'DTEND;VALUE=DATE:' + nx.getFullYear() + z(nx.getMonth() + 1) + z(nx.getDate()));
+    }
+    L.push(fold('SUMMARY:' + esc(x.title)));
+    if (x.note) L.push(fold('DESCRIPTION:' + esc(x.note)));
+    if (x.time) L.push(...alarm('-P1D', '明日：' + x.title), ...alarm('-PT30M', '30分後：' + x.title));
+    else L.push(...alarm('-PT15H', '明日：' + x.title), ...alarm('PT9H', '今日：' + x.title));
+    L.push('END:VEVENT');
+  }
+  L.push('END:VCALENDAR');
+  return L.join('\r\n') + '\r\n';
+}
+async function exportIcs() {
+  const t = new Date(); const today = t.getFullYear() + '-' + String(t.getMonth() + 1).padStart(2, '0') + '-' + String(t.getDate()).padStart(2, '0');
+  const list = (await getAll('events')).filter(x => x.date >= today).sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time));
+  if (!list.length) { $('xIcsStatus').textContent = '今日以降の予定がありません'; return; }
+  download('予定まとめ.ics', buildIcs(list), 'text/calendar');
+  $('xIcsStatus').textContent = `${list.length}件を書き出しました。開いて「すべて追加」を押してください。`;
+}
 function download(name, content, type) {
   const url = URL.createObjectURL(new Blob([content], {type}));
   const a = document.createElement('a');
@@ -965,3 +1122,4 @@ init().then(async () => {
     navigator.serviceWorker.register('./sw.js').catch(() => {});
   }
 }).catch(e => { diag('データベース接続: 失敗（' + e.message + '）'); alert('端末内保存を利用できません: ' + e.message); });
+setupExtractPanel();
